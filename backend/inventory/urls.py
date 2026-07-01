@@ -1,0 +1,45 @@
+from django.urls import path
+
+from .views import (
+    AdjustmentApproveView,
+    AdjustmentRejectView,
+    AdjustmentRequestView,
+    AuditTrailView,
+    IssueTransactionView,
+    PurchaseOrderCancelView,
+    PurchaseOrderCollectionView,
+    PurchaseOrderDetailView,
+    PurchaseOrderReceiveView,
+    PurchaseOrderSubmitView,
+    PurchaseTransactionView,
+    StockTakeCompleteView,
+    StockTakeLineDeleteView,
+    StockTakeLineView,
+    StockTakeSessionCollectionView,
+    StockTakeSessionDetailView,
+    TransactionListView,
+)
+
+urlpatterns = [
+    path("transactions", TransactionListView.as_view(), name="transactions-list"),
+    path("transactions/purchase", PurchaseTransactionView.as_view(), name="transactions-purchase"),
+    path("transactions/issue", IssueTransactionView.as_view(), name="transactions-issue"),
+    path("purchase-orders", PurchaseOrderCollectionView.as_view(), name="purchase-orders-list"),
+    path("purchase-orders/<uuid:order_id>", PurchaseOrderDetailView.as_view(), name="purchase-orders-detail"),
+    path("purchase-orders/<uuid:order_id>/submit", PurchaseOrderSubmitView.as_view(), name="purchase-orders-submit"),
+    path("purchase-orders/<uuid:order_id>/receive", PurchaseOrderReceiveView.as_view(), name="purchase-orders-receive"),
+    path("purchase-orders/<uuid:order_id>/cancel", PurchaseOrderCancelView.as_view(), name="purchase-orders-cancel"),
+    path("adjustments", AdjustmentRequestView.as_view(), name="adjustments-create"),
+    path("adjustments/<uuid:adjustment_id>/approve", AdjustmentApproveView.as_view(), name="adjustments-approve"),
+    path("adjustments/<uuid:adjustment_id>/reject", AdjustmentRejectView.as_view(), name="adjustments-reject"),
+    path("stock-takes", StockTakeSessionCollectionView.as_view(), name="stock-takes-list"),
+    path("stock-takes/<uuid:session_id>", StockTakeSessionDetailView.as_view(), name="stock-takes-detail"),
+    path("stock-takes/<uuid:session_id>/lines", StockTakeLineView.as_view(), name="stock-takes-lines"),
+    path(
+        "stock-takes/<uuid:session_id>/lines/<uuid:line_id>",
+        StockTakeLineDeleteView.as_view(),
+        name="stock-takes-line-delete",
+    ),
+    path("stock-takes/<uuid:session_id>/complete", StockTakeCompleteView.as_view(), name="stock-takes-complete"),
+    path("audit-trail", AuditTrailView.as_view(), name="audit-trail"),
+]

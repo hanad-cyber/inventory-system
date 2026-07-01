@@ -1,0 +1,156 @@
+import uuid
+
+from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.db import models
+from django.db.models import Q
+
+
+class SaleStatus(models.TextChoices):
+    DRAFT = "draft", "Draft"
+    PENDING_PAYMENT = "pending_payment", "Pending Payment"
+    PAID = "paid", "Paid"
+    VOIDED = "voided", "Voided"
+    REFUNDED = "refunded", "Refunded"
+
+
+class PaymentMethod(models.TextChoices):
+    CASH = "cash", "Cash"
+    CARD = "card", "Card"
+    MOBILE_MONEY = "mobile_money", "Mobile Money"
+
+
+class PaymentStatus(models.TextChoices):
+    RECORDED = "recorded", "Recorded"
+    CONFIRMED = "confirmed", "Confirmed"
+    FAILED = "failed", "Failed"
+    REFUNDED = "refunded", "Refunded"
+
+
+class Sale(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    receipt_no = models.CharField(max_length=30, unique=True)
+    cashier = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="sales")
+    status = models.CharField(max_length=20, choices=SaleStatus.choices, default=SaleStatus.DRAFT)
+    subtotal = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    tax = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    discount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    paid_total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    idempotency_key = models.CharField(max_length=128, blank=True, null=True, unique=True)
+    forced_offline_sync = models.BooleanField(default=False, help_text="True if sale bypassed stock validation during offline sync")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["receipt_no"]),
+            models.Index(fields=["status", "created_at"]),
+            models.Index(fields=["cashier", "created_at"]),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=Q(subtotal__gte=0), name="sale_subtotal_non_negative"),
+            models.CheckConstraint(condition=Q(tax__gte=0), name="sale_tax_non_negative"),
+            models.CheckConstraint(condition=Q(discount__gte=0), name="sale_discount_non_negative"),
+            models.CheckConstraint(condition=Q(total__gte=0), name="sale_total_non_negative"),
+            models.CheckConstraint(condition=Q(paid_total__gte=0), name="sale_paid_total_non_negative"),
+        ]
+
+
+class SaleItem(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sale = models.ForeignKey(Sale, on_delete=models.CASCADE, related_name="items")
+    product = models.ForeignKey("catalog.Product", on_delete=models.PROTECT)
+    qty = models.DecimalField(max_digits=12, decimal_places=2)
+    unit_price = models.DecimalField(max_digits=12, decimal_places=2)
+    line_total = models.DecimalField(max_digits=12, decimal_places=2)
+    serial_numbers = models.JSONField(default=list, blank=True)
+
+    def clean(self):
+        if self.qty <= 0:
+            raise ValidationError("Quantity must be greater than zero")
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=Q(qty__gt=0), name="saleitem_qty_positive"),
+            models.CheckConstraint(condition=Q(line_total__gte=0), name="saleitem_line_total_non_negative"),
+        ]
+
+
+class Payment(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sale = models.ForeignKey(Sale, on_delete=models.CASCADE, related_name="payments")
+    method = models.CharField(max_length=20, choices=PaymentMethod.choices)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    status = models.CharField(max_length=20, choices=PaymentStatus.choices, default=PaymentStatus.CONFIRMED)
+    provider_ref = models.CharField(max_length=120, blank=True)
+    metadata = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["method", "created_at"])]
+        constraints = [
+            models.CheckConstraint(condition=Q(amount__gt=0), name="payment_amount_positive"),
+        ]
+
+
+class Return(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="returns")
+    cashier = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="processed_returns")
+    reason = models.CharField(max_length=255)
+    refund_total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    idempotency_key = models.CharField(max_length=128, blank=True, null=True, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["cashier", "created_at"]),
+            models.Index(fields=["sale", "created_at"]),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=Q(refund_total__gte=0), name="return_refund_total_non_negative"),
+        ]
+
+
+class ReturnItem(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    return_record = models.ForeignKey(Return, on_delete=models.CASCADE, related_name="items")
+    sale_item = models.ForeignKey(SaleItem, on_delete=models.PROTECT)
+    qty = models.DecimalField(max_digits=12, decimal_places=2)
+    line_refund = models.DecimalField(max_digits=12, decimal_places=2)
+    serial_numbers = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=Q(qty__gt=0), name="returnitem_qty_positive"),
+            models.CheckConstraint(condition=Q(line_refund__gte=0), name="returnitem_line_refund_non_negative"),
+        ]
+
+
+class CashierShift(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    cashier = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="shifts")
+    opened_at = models.DateTimeField(auto_now_add=True)
+    closed_at = models.DateTimeField(blank=True, null=True)
+    opening_float = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    expected_total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    counted_total = models.DecimalField(max_digits=12, decimal_places=2, blank=True, null=True)
+    variance = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+
+    class Meta:
+        indexes = [models.Index(fields=["cashier", "opened_at"])]
+
+
+class IdempotencyKey(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    key = models.CharField(max_length=128)
+    scope = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["scope", "created_at"])]
+        constraints = [
+            models.UniqueConstraint(fields=["scope", "key"], name="idempotencykey_scope_key_unique"),
+        ]

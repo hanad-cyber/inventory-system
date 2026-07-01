@@ -1,0 +1,213 @@
+from collections import defaultdict
+from datetime import timedelta
+from decimal import Decimal
+
+from django.db.models import Count, DecimalField, F, Sum, Value
+from django.db.models.functions import Coalesce, TruncDate, TruncHour
+from django.utils import timezone
+from rest_framework import exceptions
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from accounts.permissions import RequireAnyPermission, RequirePermission
+from catalog.models import Product
+from config.date_utils import resolve_date_window
+from inventory.models import InventoryBalance, StockTransaction, StockTransactionType
+from pos.models import Payment, Return, Sale, SaleStatus
+
+
+def decimal_coalesce(expression, *, max_digits, decimal_places):
+    return Coalesce(
+        expression,
+        Value(Decimal("0")),
+        output_field=DecimalField(max_digits=max_digits, decimal_places=decimal_places),
+    )
+
+
+class DashboardAnalyticsView(APIView):
+    permission_classes = [RequirePermission]
+    required_permission = "view_dashboard"
+
+    def get(self, request):
+        end_date = timezone.now()
+        start_date = end_date - timedelta(days=30)
+        start_date, end_date = resolve_date_window(
+            request,
+            default_start=start_date,
+            default_end=end_date,
+        )
+
+        total_products = Product.objects.count()
+        low_stock_count = InventoryBalance.objects.filter(
+            quantity_on_hand__lte=F("product__reorder_level")
+        ).count()
+
+        sales_qs = Sale.objects.filter(created_at__range=[start_date, end_date])
+        returns_qs = Return.objects.filter(created_at__range=[start_date, end_date])
+        gross_sales_qs = sales_qs.filter(status__in=[SaleStatus.PAID, SaleStatus.REFUNDED])
+
+        total_paid = (
+            gross_sales_qs.aggregate(total=decimal_coalesce(Sum("paid_total"), max_digits=12, decimal_places=2))
+            .get("total")
+            or Decimal("0")
+        )
+        total_refunds = (
+            returns_qs.aggregate(total=decimal_coalesce(Sum("refund_total"), max_digits=12, decimal_places=2))
+            .get("total")
+            or Decimal("0")
+        )
+        total_revenue = total_paid - total_refunds
+
+        revenue_by_day = defaultdict(Decimal)
+        for row in (
+            gross_sales_qs.annotate(day=TruncDate("created_at"))
+            .values("day")
+            .annotate(amount=decimal_coalesce(Sum("paid_total"), max_digits=12, decimal_places=2))
+            .order_by("day")
+        ):
+            revenue_by_day[row["day"]] += row["amount"] or Decimal("0")
+
+        for row in (
+            returns_qs.annotate(day=TruncDate("created_at"))
+            .values("day")
+            .annotate(amount=decimal_coalesce(Sum("refund_total"), max_digits=12, decimal_places=2))
+            .order_by("day")
+        ):
+            revenue_by_day[row["day"]] -= row["amount"] or Decimal("0")
+
+        revenue_trend = [
+            {"day": day, "amount": amount}
+            for day, amount in sorted(revenue_by_day.items(), key=lambda item: item[0])
+        ]
+
+        payment_breakdown = list(
+            Payment.objects.filter(
+                sale__status__in=[SaleStatus.PAID, SaleStatus.REFUNDED],
+                created_at__range=[start_date, end_date],
+            )
+            .values("method")
+            .annotate(amount=decimal_coalesce(Sum("amount"), max_digits=12, decimal_places=2))
+            .order_by("method")
+        )
+
+        top_movers = list(
+            StockTransaction.objects.filter(type=StockTransactionType.SALE, created_at__range=[start_date, end_date])
+            .values("product__sku", "product__name")
+            .annotate(moved=decimal_coalesce(Sum(F("qty_delta") * -1), max_digits=14, decimal_places=2))
+            .order_by("-moved")[:10]
+        )
+
+        shrinkage_trend = list(
+            StockTransaction.objects.filter(
+                type=StockTransactionType.ADJUSTMENT,
+                qty_delta__lt=0,
+                created_at__range=[start_date, end_date],
+            )
+            .annotate(day=TruncDate("created_at"))
+            .values("day")
+            .annotate(total=decimal_coalesce(Sum(F("qty_delta") * -1), max_digits=14, decimal_places=2))
+            .order_by("day")
+        )
+
+        data = {
+            "summary": {
+                "total_products": total_products,
+                "low_stock_count": low_stock_count,
+                "total_revenue": total_revenue,
+                "total_revenue_30d": total_revenue,
+            },
+            "charts": {
+                "revenue_trend": revenue_trend,
+                "payment_breakdown": payment_breakdown,
+                "top_movers": top_movers,
+                "shrinkage_trend": shrinkage_trend,
+            },
+            "filters": {
+                "start_date": start_date.date().isoformat(),
+                "end_date": end_date.date().isoformat(),
+            },
+        }
+        return Response(data)
+
+
+class CashierAnalyticsView(APIView):
+    permission_classes = [RequireAnyPermission]
+    required_permissions = {"process_sale", "view_analytics"}
+
+    def get(self, request):
+        end = timezone.now()
+        local_now = timezone.localtime(end)
+        start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        start, end = resolve_date_window(request, default_start=start, default_end=end)
+
+        from accounts.models import ROLE_PERMISSIONS
+        user_perms = ROLE_PERMISSIONS.get(request.user.role, [])
+        is_overview_user = "*" in user_perms or "view_analytics" in user_perms
+
+        if is_overview_user:
+            qs = Sale.objects.filter(created_at__range=[start, end])
+            returns_qs = Return.objects.filter(created_at__range=[start, end])
+        else:
+            qs = Sale.objects.filter(cashier=request.user, created_at__range=[start, end])
+            returns_qs = Return.objects.filter(cashier=request.user, created_at__range=[start, end])
+
+        gross_sales_qs = qs.filter(status__in=[SaleStatus.PAID, SaleStatus.REFUNDED])
+
+        sales_count = gross_sales_qs.count()
+        gross_sales_total = (
+            gross_sales_qs.aggregate(total=decimal_coalesce(Sum("paid_total"), max_digits=12, decimal_places=2))
+            .get("total")
+            or Decimal("0")
+        )
+        returns_count = returns_qs.count()
+        returns_total = (
+            returns_qs.aggregate(total=decimal_coalesce(Sum("refund_total"), max_digits=12, decimal_places=2))
+            .get("total")
+            or Decimal("0")
+        )
+        net_sales_total = gross_sales_total - returns_total
+
+        throughput_map = defaultdict(lambda: {"count": 0, "amount": Decimal("0")})
+
+        for row in (
+            gross_sales_qs.annotate(hour=TruncHour("created_at"))
+            .values("hour")
+            .annotate(count=Count("id"), amount=decimal_coalesce(Sum("paid_total"), max_digits=12, decimal_places=2))
+            .order_by("hour")
+        ):
+            throughput_map[row["hour"]]["count"] += row["count"] or 0
+            throughput_map[row["hour"]]["amount"] += row["amount"] or Decimal("0")
+
+        for row in (
+            returns_qs.annotate(hour=TruncHour("created_at"))
+            .values("hour")
+            .annotate(amount=decimal_coalesce(Sum("refund_total"), max_digits=12, decimal_places=2))
+            .order_by("hour")
+        ):
+            throughput_map[row["hour"]]["amount"] -= row["amount"] or Decimal("0")
+
+        throughput = [
+            {"hour": hour, "count": values["count"], "amount": values["amount"]}
+            for hour, values in sorted(throughput_map.items(), key=lambda item: item[0])
+        ]
+
+        return Response(
+            {
+                "summary": {
+                    "sales_count": sales_count,
+                    "sales_total": net_sales_total,
+                    "returns_count": returns_count,
+                    "returns_total": returns_total,
+                    "sales_count_today": sales_count,
+                    "sales_total_today": net_sales_total,
+                    "gross_sales_total_today": gross_sales_total,
+                    "returns_count_today": returns_count,
+                    "returns_total_today": returns_total,
+                },
+                "throughput": throughput,
+                "filters": {
+                    "start_date": start.date().isoformat(),
+                    "end_date": end.date().isoformat(),
+                },
+            }
+        )
