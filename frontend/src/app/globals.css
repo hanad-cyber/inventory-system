@@ -1,0 +1,518 @@
+@import "tailwindcss";
+
+/* ═══════════════════════════════════════════════════
+   AL-RAXMA DESIGN SYSTEM — Global Tokens
+   ═══════════════════════════════════════════════════ */
+
+:root {
+  /* ── Palette: Neutral ── */
+  --gray-25:  #FCFCFD;
+  --gray-50:  #F8FAFC;
+  --gray-100: #F1F5F9;
+  --gray-200: #E2E8F0;
+  --gray-300: #CBD5E1;
+  --gray-400: #94A3B8;
+  --gray-500: #64748B;
+  --gray-600: #475569;
+  --gray-700: #334155;
+  --gray-800: #1E293B;
+  --gray-900: #0F172A;
+
+  /* ── Palette: Primary (Indigo) — The hero accent ── */
+  --primary-50:  #EFF6FF;
+  --primary-100: #DBEAFE;
+  --primary-200: #BFDBFE;
+  --primary-300: #93C5FD;
+  --primary-400: #60A5FA;
+  --primary-500: #2563EB;
+  --primary-600: #1D4ED8;
+  --primary-700: #1E40AF;
+  --primary-800: #1E3A8A;
+  --primary-900: #172554;
+
+  /* ── Palette: Success (Emerald) ── */
+  --success-50:  #ECFDF5;
+  --success-100: #D1FAE5;
+  --success-200: #A7F3D0;
+  --success-400: #34D399;
+  --success-500: #10B981;
+  --success-600: #059669;
+  --success-700: #047857;
+  --success-800: #065F46;
+  --success-900: #064E3B;
+
+  /* ── Palette: Warning (Amber) ── */
+  --warning-50:  #FFFBEB;
+  --warning-100: #FEF3C7;
+  --warning-200: #FDE68A;
+  --warning-500: #F59E0B;
+  --warning-600: #D97706;
+  --warning-700: #B45309;
+  --warning-800: #92400E;
+  --warning-900: #78350F;
+
+  /* ── Palette: Danger (Rose) ── */
+  --danger-50:  #FEF2F2;
+  --danger-100: #FEE2E2;
+  --danger-200: #FECACA;
+  --danger-500: #EF4444;
+  --danger-600: #DC2626;
+  --danger-700: #B91C1C;
+
+  /* ── Palette: Info (Sky) ── */
+  --info-50:  #ECFEFF;
+  --info-100: #CFFAFE;
+  --info-500: #06B6D4;
+  --info-600: #0891B2;
+  --info-700: #0E7490;
+
+  /* ── Semantic Surface Tokens ── */
+  --surface-ground:  #F8FAFC;
+  --surface-card:    rgba(255, 255, 255, 0.94);
+  --surface-raised:  #FFFFFF;
+  --surface-muted:   #F1F5F9;
+  --surface-overlay: rgba(15, 23, 42, 0.58);
+  --backdrop-blur:   blur(14px) saturate(160%);
+
+  /* ── Semantic Border Tokens ── */
+  --border-default:  var(--gray-200);
+  --border-subtle:   var(--gray-100);
+  --border-strong:   var(--gray-300);
+  --border-focus:    var(--primary-500);
+
+  /* ── Semantic Text Tokens ── */
+  --text-primary:    var(--gray-900);
+  --text-secondary:  var(--gray-600);
+  --text-tertiary:   var(--gray-400);
+  --text-inverse:    #FFFFFF;
+  --text-link:       var(--primary-600);
+  --text-on-primary: #FFFFFF;
+
+  /* ── Elevation / Shadow System ── */
+  --shadow-xs:  0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-sm:  0 1px 3px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-md:  0 10px 22px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
+  --shadow-lg:  0 18px 42px rgba(15, 23, 42, 0.10), 0 6px 16px rgba(15, 23, 42, 0.05);
+  --shadow-xl:  0 28px 64px rgba(15, 23, 42, 0.13), 0 10px 24px rgba(15, 23, 42, 0.07);
+  --shadow-glow-primary: 0 0 0 3px rgba(37, 99, 235, 0.18);
+  --shadow-glow-danger:  0 0 0 3px rgba(239, 68, 68, 0.16);
+  --shadow-glow-success: 0 0 0 3px rgba(16, 185, 129, 0.18);
+  --shadow-glow-warning: 0 0 0 3px rgba(245, 158, 11, 0.20);
+
+  /* ── Border Radius Scale ── */
+  --radius-sm:   4px;
+  --radius-md:   6px;
+  --radius-lg:   8px;
+  --radius-xl:   10px;
+  --radius-2xl:  12px;
+  --radius-3xl:  16px;
+  --radius-full: 9999px;
+
+  /* ── Spacing Scale (4px base) ── */
+  --space-0:  0;
+  --space-1:  4px;
+  --space-2:  8px;
+  --space-3:  12px;
+  --space-4:  16px;
+  --space-5:  20px;
+  --space-6:  24px;
+  --space-8:  32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+
+  /* ── Typography ── */
+  --font-display: var(--font-sora), 'Sora', sans-serif;
+  --font-body:    var(--font-inter), 'Inter', var(--font-manrope), 'Manrope', sans-serif;
+  --font-mono:    'JetBrains Mono', 'Fira Code', monospace;
+
+  /* ── Transition Presets ── */
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring:   cubic-bezier(0.34, 1.56, 0.64, 1);
+  --duration-fast:    120ms;
+  --duration-normal:  200ms;
+  --duration-smooth:  320ms;
+  --duration-slow:    480ms;
+}
+
+html[data-theme="dark"] {
+  --gray-25:  #0B1120;
+  --gray-50:  #111827;
+  --gray-100: #1F2937;
+  --gray-200: #374151;
+  --gray-300: #4B5563;
+  --gray-400: #6B7280;
+  --gray-500: #9CA3AF;
+  --gray-600: #CBD5E1;
+  --gray-700: #E2E8F0;
+  --gray-800: #F1F5F9;
+  --gray-900: #F8FAFC;
+
+  --primary-50:  rgba(37, 99, 235, 0.14);
+  --primary-100: rgba(37, 99, 235, 0.20);
+  --primary-200: rgba(96, 165, 250, 0.34);
+  --primary-300: #60A5FA;
+  --primary-400: #93C5FD;
+  --primary-500: #60A5FA;
+  --primary-600: #3B82F6;
+  --primary-700: #93C5FD;
+  --primary-800: #BFDBFE;
+  --primary-900: #DBEAFE;
+
+  --success-50:  rgba(16, 185, 129, 0.12);
+  --success-100: rgba(16, 185, 129, 0.18);
+  --success-200: rgba(52, 211, 153, 0.30);
+  --success-500: #34D399;
+  --success-600: #10B981;
+  --success-700: #A7F3D0;
+  --success-800: #D1FAE5;
+
+  --warning-50:  rgba(245, 158, 11, 0.13);
+  --warning-100: rgba(245, 158, 11, 0.20);
+  --warning-200: rgba(251, 191, 36, 0.32);
+  --warning-500: #FBBF24;
+  --warning-600: #F59E0B;
+  --warning-700: #FDE68A;
+  --warning-800: #FEF3C7;
+
+  --danger-50:  rgba(239, 68, 68, 0.13);
+  --danger-100: rgba(239, 68, 68, 0.20);
+  --danger-200: rgba(248, 113, 113, 0.32);
+  --danger-500: #F87171;
+  --danger-600: #EF4444;
+  --danger-700: #FECACA;
+
+  --info-50:  rgba(6, 182, 212, 0.13);
+  --info-100: rgba(6, 182, 212, 0.20);
+  --info-500: #22D3EE;
+  --info-600: #06B6D4;
+  --info-700: #A5F3FC;
+
+  --surface-ground:  #0B1120;
+  --surface-card:    rgba(15, 23, 42, 0.92);
+  --surface-raised:  #111827;
+  --surface-muted:   #1E293B;
+  --surface-overlay: rgba(2, 6, 23, 0.72);
+
+  --border-default: rgba(148, 163, 184, 0.22);
+  --border-subtle:  rgba(148, 163, 184, 0.14);
+  --border-strong:  rgba(148, 163, 184, 0.38);
+
+  --text-primary:   #F8FAFC;
+  --text-secondary: #CBD5E1;
+  --text-tertiary:  #94A3B8;
+  --text-link:      #93C5FD;
+
+  --shadow-xs:  0 1px 2px rgba(0, 0, 0, 0.30);
+  --shadow-sm:  0 1px 3px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.26);
+  --shadow-md:  0 10px 24px rgba(0, 0, 0, 0.34), 0 2px 8px rgba(0, 0, 0, 0.28);
+  --shadow-lg:  0 18px 44px rgba(0, 0, 0, 0.40), 0 6px 18px rgba(0, 0, 0, 0.30);
+  --shadow-xl:  0 28px 70px rgba(0, 0, 0, 0.46), 0 10px 28px rgba(0, 0, 0, 0.34);
+}
+
+
+/* ═══════════════════════════════════════════════════
+   BASE RESET & DEFAULTS
+   ═══════════════════════════════════════════════════ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background:
+    linear-gradient(180deg, var(--surface-raised) 0%, var(--surface-ground) 46%, var(--gray-100) 100%);
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  line-height: 1.6;
+}
+
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgba(15, 23, 42, 0.025) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(15, 23, 42, 0.025) 1px, transparent 1px);
+  background-size: 56px 56px;
+  mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.28), transparent 78%);
+  z-index: -1;
+}
+
+html[data-theme="dark"] body {
+  background:
+    linear-gradient(180deg, #0B1120 0%, #0F172A 48%, #111827 100%);
+}
+
+html[data-theme="dark"] body::before {
+  background-image:
+    linear-gradient(rgba(148, 163, 184, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(148, 163, 184, 0.045) 1px, transparent 1px);
+}
+
+h1, h2, h3, h4, h5, h6 {
+  font-family: var(--font-display);
+  line-height: 1.25;
+  letter-spacing: 0;
+  color: var(--text-primary);
+}
+
+p, span, a, button, input, textarea, select, label, table, td, th {
+  font-family: var(--font-body);
+}
+
+/* ═══════════════════════════════════════════════════
+   SCROLLBAR (Subtle, non-intrusive)
+   ═══════════════════════════════════════════════════ */
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--gray-300);
+  border-radius: var(--radius-full);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--gray-400);
+}
+
+
+/* ═══════════════════════════════════════════════════
+   KEYFRAME ANIMATIONS
+   ═══════════════════════════════════════════════════ */
+
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+@keyframes slideInRight {
+  from {
+    opacity: 0;
+    transform: translateX(100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes slideOutRight {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(100%);
+  }
+}
+
+@keyframes slideInUp {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes scaleIn {
+  from {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(360deg); }
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50%      { opacity: 0.4; }
+}
+
+/* ═══════════════════════════════════════════════════
+   UTILITY CLASSES — Design System Primitives
+   ═══════════════════════════════════════════════════ */
+
+/* Card / Panel Surface */
+.nx-card {
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-sm);
+  transition:
+    box-shadow var(--duration-normal) var(--ease-out-expo),
+    transform var(--duration-normal) var(--ease-out-expo),
+    border-color var(--duration-normal) var(--ease-out-expo);
+}
+
+.nx-card:hover {
+  box-shadow: var(--shadow-md);
+  border-color: rgba(31, 95, 170, 0.16);
+}
+
+.nx-card-static {
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-sm);
+}
+
+/* Glassmorphism Panel (for overlays, modals, elevated content) */
+.nx-glass {
+  background: var(--surface-card);
+  backdrop-filter: var(--backdrop-blur);
+  -webkit-backdrop-filter: var(--backdrop-blur);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-xl);
+  border-radius: var(--radius-2xl);
+}
+
+/* Page entry animation */
+.nx-page-enter {
+  animation: fadeUp var(--duration-smooth) var(--ease-out-expo) both;
+}
+
+/* Staggered children animation */
+.nx-stagger > * {
+  animation: fadeUp var(--duration-smooth) var(--ease-out-expo) both;
+}
+.nx-stagger > *:nth-child(1) { animation-delay: 0ms; }
+.nx-stagger > *:nth-child(2) { animation-delay: 60ms; }
+.nx-stagger > *:nth-child(3) { animation-delay: 120ms; }
+.nx-stagger > *:nth-child(4) { animation-delay: 180ms; }
+.nx-stagger > *:nth-child(5) { animation-delay: 240ms; }
+.nx-stagger > *:nth-child(6) { animation-delay: 300ms; }
+.nx-stagger > *:nth-child(7) { animation-delay: 360ms; }
+.nx-stagger > *:nth-child(8) { animation-delay: 420ms; }
+
+/* Shimmer / Skeleton loading */
+.nx-skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--gray-100) 25%,
+    var(--gray-50) 50%,
+    var(--gray-100) 75%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.8s ease-in-out infinite;
+  border-radius: var(--radius-md);
+}
+
+/* Spinner */
+.nx-spinner {
+  width: 18px;
+  height: 18px;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: var(--radius-full);
+  animation: spin 600ms linear infinite;
+}
+
+/* Status dot (for badges and indicators) */
+.nx-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+  flex-shrink: 0;
+}
+
+.nx-dot-pulse {
+  animation: pulse-dot 2s ease-in-out infinite;
+}
+
+/* ── Focus Ring ── */
+.nx-focus-ring:focus-visible {
+  outline: none;
+  box-shadow: var(--shadow-glow-primary);
+}
+
+/* ── Bento Grid ── */
+.nx-bento {
+  display: grid;
+  gap: var(--space-4);
+}
+
+@media (min-width: 768px) {
+  .nx-bento {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1024px) {
+  .nx-bento {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+  }
+}
+
+/* Legacy support — old classes still work during migration */
+.glass-panel {
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-sm);
+}
+
+.metric-card {
+  border-radius: var(--radius-xl);
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-sm);
+}
+
+.page-grid {
+  display: grid;
+  gap: var(--space-4);
+}
+
+@media (min-width: 1024px) {
+  .page-grid {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+  }
+}
+
+.card-fade {
+  animation: fadeUp var(--duration-smooth) var(--ease-out-expo) both;
+}
