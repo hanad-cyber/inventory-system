@@ -88,8 +88,6 @@ export function StatCard({
                 trendColors[trendDirection],
               )}
             >
-              {trendDirection === "up" && "+ "}
-              {trendDirection === "down" && "- "}
               {trend}
             </p>
           )}

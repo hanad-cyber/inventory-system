@@ -1,4 +1,4 @@
-import type { PurchaseOrder, StockTakeSession } from "@/lib/types";
+﻿import type { PurchaseOrder, StockTakeSession } from "@/lib/types";
 
 function normalizeApiBaseUrl(rawValue?: string): string {
   const value = rawValue?.trim();
@@ -24,7 +24,7 @@ export function getApiOrigin(): string {
     return window.location.origin;
   }
 
-  // SSR fallback – honour the PORT env var Next.js sets at runtime
+  // SSR fallback - honour the PORT env var Next.js sets at runtime
   const port = process.env.PORT || "3000";
   return `http://localhost:${port}`;
 }
@@ -50,6 +50,49 @@ type RequestOptions = {
   body?: unknown;
   headers?: HeadersInit;
   cache?: RequestCache;
+};
+
+export type BackupRecord = {
+  id: string;
+  backup_type: "manual" | "daily" | "weekly" | "monthly" | "pre_restore";
+  status: "running" | "completed" | "failed";
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  object_count: number;
+  media_file_count: number;
+  manifest: Record<string, unknown>;
+  error_message: string;
+  created_by_email: string | null;
+  created_at: string;
+  completed_at: string | null;
+};
+
+export type BackupPolicy = {
+  create_enabled: boolean;
+  restore_enabled: boolean;
+  encryption: string;
+  retention: {
+    daily: number;
+    weekly: number;
+    monthly: number;
+  };
+  latest_backup_at: string | null;
+  latest_backup_id: string | null;
+  private_storage: boolean;
+};
+
+export type BackupValidationResult = {
+  valid: boolean;
+  sha256: string;
+  created_at: string | null;
+  backup_type: string | null;
+  database_engine: string | null;
+  object_count: number;
+  media_file_count: number;
+  included_apps: string[];
+  restore_enabled: boolean;
+  checked_at: string;
 };
 
 type CurrentUser = {
@@ -282,9 +325,48 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   return (await res.json()) as T;
 }
 
+async function apiBlobRequest(path: string, options: RequestOptions = {}): Promise<{ blob: Blob; filename: string }> {
+  let res: Response;
+  try {
+    res = await performRequest(path, options, true);
+  } catch {
+    throw new Error(buildConnectionErrorMessage());
+  }
+
+  if (!res.ok) {
+    const payload = await res.json().catch(() => null);
+    const message = readErrorMessage(payload, `Request failed (${res.status})`);
+    throw new Error(message);
+  }
+
+  const contentDisposition = res.headers.get("content-disposition") || "";
+  const filenameMatch = contentDisposition.match(/filename="?([^"]+)"?/i);
+  return {
+    blob: await res.blob(),
+    filename: filenameMatch?.[1] || "inventory-backup.zip",
+  };
+}
+
 export function clearCurrentUserCache() {
   currentUserCache = null;
   currentUserPromise = null;
+}
+
+function clearPosCartStorage(): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+
+  try {
+    for (let index = localStorage.length - 1; index >= 0; index -= 1) {
+      const key = localStorage.key(index);
+      if (key === "al-raxma-pos-cart" || key?.startsWith("al-raxma-pos-cart:")) {
+        localStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Storage may be disabled. Server logout remains the security boundary.
+  }
 }
 
 export function setCurrentUserCache(user: CurrentUser) {
@@ -334,6 +416,7 @@ export const api = {
   logout: async () => {
     const result = await apiRequest<{ detail: string }>("/auth/logout", { method: "POST", body: {} });
     csrfTokenPromise = null; // Invalidate cached CSRF so a fresh cookie is fetched next session
+    clearPosCartStorage();
     clearCurrentUserCache();
     return result;
   },
@@ -441,4 +524,20 @@ export const api = {
     apiRequest<StockTakeSession>(`/stock-takes/${sessionId}/complete`, {
       method: "POST",
     }),
+  backupPolicy: () => apiRequest<BackupPolicy>("/backups/policy"),
+  backups: () => apiRequest<BackupRecord[]>("/backups"),
+  createBackup: (payload: { backup_type?: BackupRecord["backup_type"] } = {}) =>
+    apiRequest<BackupRecord>("/backups", {
+      method: "POST",
+      body: payload,
+    }),
+  downloadBackup: (backupId: string) => apiBlobRequest(`/backups/${backupId}/download`),
+  validateBackup: (file: File) => {
+    const formData = new FormData();
+    formData.set("file", file);
+    return apiRequest<BackupValidationResult>("/backups/validate", {
+      method: "POST",
+      body: formData,
+    });
+  },
 };

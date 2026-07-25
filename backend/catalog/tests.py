@@ -119,6 +119,32 @@ class CatalogPermissionTests(APITestCase):
         )
         self.assertEqual(supplier_response.status_code, status.HTTP_201_CREATED)
 
+    def test_manager_can_configure_serial_number_requirement(self):
+        self.client.force_authenticate(self.manager)
+
+        create_response = self.client.post(
+            "/api/v1/products/",
+            {
+                "sku": "SER-001",
+                "name": "Serialized Product",
+                "unit": "pcs",
+                "selling_price": "99.00",
+                "requires_serial_number": True,
+            },
+            format="json",
+        )
+        self.assertEqual(create_response.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(create_response.data["requires_serial_number"])
+
+        product_id = create_response.data["id"]
+        patch_response = self.client.patch(
+            f"/api/v1/products/{product_id}/",
+            {"requires_serial_number": False},
+            format="json",
+        )
+        self.assertEqual(patch_response.status_code, status.HTTP_200_OK)
+        self.assertFalse(patch_response.data["requires_serial_number"])
+
     def test_cashier_catalog_response_does_not_expose_average_cost(self):
         self.client.force_authenticate(self.cashier)
 

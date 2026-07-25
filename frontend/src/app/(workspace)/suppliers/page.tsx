@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import {
   Badge,
@@ -238,7 +238,7 @@ export default function SuppliersPage() {
           title={s.address}
           style={{ color: "var(--text-secondary)" }}
         >
-          {s.address || "—"}
+          {s.address || " - "}
         </span>
       ),
     },

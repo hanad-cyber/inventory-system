@@ -1,37 +1,40 @@
-import os
-import django
-import requests
-import json
+def main():
+    import os
 
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings')
-django.setup()
+    import django
 
-from accounts.models import User, UserRole
-from rest_framework.test import APIClient
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+    django.setup()
 
-client = APIClient()
+    from accounts.models import User, UserRole
+    from rest_framework.test import APIClient
 
-# Get a manager
-manager = User.objects.filter(role=UserRole.MANAGER).first()
-print(f"Testing with Manager: {manager.email}")
-client.force_authenticate(user=manager)
+    client = APIClient()
 
-# Test Purchase Orders
-res = client.get('/api/v1/purchase-orders')
-print("Purchase Orders GET:", res.status_code, res.data if res.status_code != 200 else "OK")
+    manager = User.objects.filter(role=UserRole.MANAGER).first()
+    if manager is None:
+        raise SystemExit("No manager user found. Run seed_demo first.")
 
-# Test Suppliers
-res = client.get('/api/v1/suppliers')
-print("Suppliers GET:", res.status_code, res.data if res.status_code != 200 else "OK")
+    print(f"Testing with Manager: {manager.email}")
+    client.force_authenticate(user=manager)
 
-# Test Products
-res = client.get('/api/v1/products')
-print("Products GET:", res.status_code, res.data if res.status_code != 200 else "OK")
+    for label, path in [
+        ("Purchase Orders GET", "/api/v1/purchase-orders"),
+        ("Suppliers GET", "/api/v1/suppliers"),
+        ("Products GET", "/api/v1/products"),
+    ]:
+        res = client.get(path)
+        print(label, res.status_code, res.data if res.status_code != 200 else "OK")
 
-# Get a clerk
-clerk = User.objects.filter(role=UserRole.CLERK).first()
-print(f"Testing with Clerk: {clerk.email}")
-client.force_authenticate(user=clerk)
-res = client.get('/api/v1/purchase-orders')
-print("Purchase Orders GET:", res.status_code, res.data if res.status_code != 200 else "OK")
+    clerk = User.objects.filter(role=UserRole.CLERK).first()
+    if clerk is None:
+        raise SystemExit("No clerk user found. Run seed_demo first.")
 
+    print(f"Testing with Clerk: {clerk.email}")
+    client.force_authenticate(user=clerk)
+    res = client.get("/api/v1/purchase-orders")
+    print("Purchase Orders GET:", res.status_code, res.data if res.status_code != 200 else "OK")
+
+
+if __name__ == "__main__":
+    main()

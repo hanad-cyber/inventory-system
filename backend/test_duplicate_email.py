@@ -1,26 +1,32 @@
-import os
-import django
+def main():
+    import os
 
-os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
-django.setup()
+    import django
 
-from accounts.models import User
-from accounts.serializers import UserCreateSerializer
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+    django.setup()
 
-# Create a user first
-user1, _ = User.objects.get_or_create(email="unique@example.com", username="unique")
+    from accounts.models import User
+    from accounts.serializers import UserCreateSerializer
 
-# Try to create another user with same email but different case using serializer
-s = UserCreateSerializer(data={
-    "email": "Unique@example.com",
-    "username": "unique2",
-    "password": "StrongPassword123!"
-})
+    User.objects.get_or_create(email="unique@example.com", username="unique")
 
-try:
-    if s.is_valid(raise_exception=True):
-        print("Serializer is valid!")
-        s.save()
-        print("Saved successfully!")
-except Exception as e:
-    print("Error:", type(e), e)
+    serializer = UserCreateSerializer(
+        data={
+            "email": "Unique@example.com",
+            "username": "unique2",
+            "password": "StrongPassword123!",
+        }
+    )
+
+    try:
+        if serializer.is_valid(raise_exception=True):
+            print("Serializer is valid!")
+            serializer.save()
+            print("Saved successfully!")
+    except Exception as exc:
+        print("Error:", type(exc), exc)
+
+
+if __name__ == "__main__":
+    main()

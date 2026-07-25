@@ -1,7 +1,7 @@
-@import "tailwindcss";
+﻿@import "tailwindcss";
 
 /* ═══════════════════════════════════════════════════
-   AL-RAXMA DESIGN SYSTEM — Global Tokens
+   AL-RAXMA DESIGN SYSTEM  -  Global Tokens
    ═══════════════════════════════════════════════════ */
 
 :root {
@@ -18,7 +18,7 @@
   --gray-800: #1E293B;
   --gray-900: #0F172A;
 
-  /* ── Palette: Primary (Indigo) — The hero accent ── */
+  /* ── Palette: Primary (Indigo)  -  The hero accent ── */
   --primary-50:  #EFF6FF;
   --primary-100: #DBEAFE;
   --primary-200: #BFDBFE;
@@ -374,7 +374,7 @@ p, span, a, button, input, textarea, select, label, table, td, th {
 }
 
 /* ═══════════════════════════════════════════════════
-   UTILITY CLASSES — Design System Primitives
+   UTILITY CLASSES  -  Design System Primitives
    ═══════════════════════════════════════════════════ */
 
 /* Card / Panel Surface */
@@ -488,7 +488,7 @@ p, span, a, button, input, textarea, select, label, table, td, th {
   }
 }
 
-/* Legacy support — old classes still work during migration */
+/* Legacy support  -  old classes still work during migration */
 .glass-panel {
   background: var(--surface-card);
   border: 1px solid var(--border-default);

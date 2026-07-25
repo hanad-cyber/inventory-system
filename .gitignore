@@ -14,17 +14,44 @@ __pycache__/
 db.sqlite3
 media/
 staticfiles/
+private_backups/
+backend/private_backups/
 
 # Next.js / Node
 node_modules/
 .next/
 out/
 dist/
+coverage/
+*.tsbuildinfo
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# Logs, Python tooling, and local test output
+*.log
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Temporary and editor backup files
+*.tmp
+*.bak
+*~
+~$*
+
+# OneDrive conflict-copy names
+*-macbookpro
+*-macbookpro.*
 
 # VS Code / system
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Generated analysis / local artifacts
+.scannerwork/
+tmp/
+output/

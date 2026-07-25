@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { Button, Input } from "@/components/ui";
 import { api } from "@/lib/api";
@@ -104,7 +104,7 @@ export default function CashierLoginPage() {
             </p>
             <ul className="space-y-2">
               {[
-                "Process sales & mixed payments",
+                "Process cash sales",
                 "Handle customer returns",
                 "Open & close cash shifts",
                 "Automatic cash reconciliation",
@@ -131,7 +131,7 @@ export default function CashierLoginPage() {
             className="text-xs"
             style={{ color: "rgba(255,255,255,0.5)" }}
           >
-            Dual-factor · PIN + Password · Shift accountability
+            Dual-factor - PIN + Password - Shift accountability
           </span>
         </div>
       </div>

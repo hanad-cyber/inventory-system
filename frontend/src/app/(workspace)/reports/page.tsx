@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { Button, Input, useToast } from "@/components/ui";
 import { apiRequest, buildApiUrl } from "@/lib/api";
@@ -9,6 +9,7 @@ import {
   BarChart2,
   Calendar,
   CheckCircle2,
+  ClipboardList,
   FileSpreadsheet,
   FileText,
   Loader2,
@@ -158,9 +159,9 @@ export default function ReportsPage() {
       >
         <Calendar size={16} style={{ color: "var(--primary-500)" }} />
         <p className="text-sm" style={{ color: "var(--text-secondary)" }}>
-          Reports will use the date range:{" "}
+          Date-filtered reports will use:{" "}
           <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
-            {formattedStart} – {formattedEnd}
+            {formattedStart} - {formattedEnd}
           </span>
         </p>
         <span
@@ -184,7 +185,7 @@ export default function ReportsPage() {
           Export Center
         </h2>
         <p className="text-sm mb-5" style={{ color: "var(--text-tertiary)" }}>
-          Download operations reports as spreadsheet or PDF.
+          Download traceable operations reports as CSV or PDF.
         </p>
 
         <div className="grid gap-4 sm:grid-cols-2">
@@ -315,16 +316,57 @@ export default function ReportsPage() {
         </div>
       </section>
 
+      <section className="grid gap-4 lg:grid-cols-3">
+        <div
+          className="rounded-[var(--radius-lg)] border p-4"
+          style={{ background: "var(--surface-card)", borderColor: "var(--border-default)" }}
+        >
+          <div className="flex items-center gap-2 mb-2">
+            <ClipboardList size={16} style={{ color: "var(--primary-600)" }} />
+            <h3 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>
+              Export Safety
+            </h3>
+          </div>
+          <p className="text-xs leading-5" style={{ color: "var(--text-secondary)" }}>
+            CSV exports escape spreadsheet formulas. PDF exports include generation time and page numbering for audit review.
+          </p>
+        </div>
+        <div
+          className="rounded-[var(--radius-lg)] border p-4"
+          style={{ background: "var(--surface-card)", borderColor: "var(--border-default)" }}
+        >
+          <h3 className="text-sm font-bold mb-2" style={{ color: "var(--text-primary)" }}>
+            Date Behavior
+          </h3>
+          <p className="text-xs leading-5" style={{ color: "var(--text-secondary)" }}>
+            Sales, returns, and movements follow the selected date range. Stock on hand is always a live snapshot.
+          </p>
+        </div>
+        <div
+          className="rounded-[var(--radius-lg)] border p-4"
+          style={{ background: "var(--surface-card)", borderColor: "var(--border-default)" }}
+        >
+          <h3 className="text-sm font-bold mb-2" style={{ color: "var(--text-primary)" }}>
+            Recent Downloads
+          </h3>
+          <p className="text-xs leading-5" style={{ color: "var(--text-secondary)" }}>
+            {recentDownloads.length
+              ? `${recentDownloads.length} export${recentDownloads.length === 1 ? "" : "s"} prepared in this session.`
+              : "Exports prepared in this browser session will appear here."}
+          </p>
+        </div>
+      </section>
+
       {/* ── Divider ── */}
       <div className="flex items-center gap-4">
         <div className="flex-1 h-px" style={{ background: "var(--border-subtle)" }} />
         <span className="text-[10px] font-bold uppercase tracking-widest" style={{ color: "var(--text-tertiary)" }}>
-          or use AI
+          guided search
         </span>
         <div className="flex-1 h-px" style={{ background: "var(--border-subtle)" }} />
       </div>
 
-      {/* ── AI Report Assistant ── */}
+      {/* ── Report Assistant ── */}
       <section>
         <div
           className="rounded-[var(--radius-lg)] border overflow-hidden"
@@ -343,10 +385,10 @@ export default function ReportsPage() {
                 className="text-sm font-bold leading-tight"
                 style={{ color: "var(--text-primary)" }}
               >
-                Smart Report Assistant
+                Report Finder
               </h3>
               <p className="text-xs" style={{ color: "var(--text-tertiary)" }}>
-                Describe what you need in plain English
+                Describe the report you need in plain English
               </p>
             </div>
           </div>
@@ -400,7 +442,7 @@ export default function ReportsPage() {
                     }}
                   >
                     <ArrowDownToLine size={14} />
-                    {downloading ? "Downloading..." : "Download Report"}
+                    {downloading ? "Downloading..." : "Download CSV"}
                   </button>
                 </div>
               </div>

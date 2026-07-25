@@ -1,11 +1,14 @@
 /**
- * React hook for the POS offline sync system.
+ * React hook for the server-authoritative POS catalog.
  *
  * Provides:
- * - Connection status (online/offline/syncing)
- * - Pending sale count
+ * - Connection status
+ * - Frozen legacy pending-sale count
  * - Catalog loading from IndexedDB
- * - Sale queueing (works offline or online)
+ * - Online catalog refresh
+ *
+ * Offline checkout and automatic sync are intentionally disabled. Existing
+ * IndexedDB sale records remain untouched for manual reconciliation.
  */
 
 "use client";
@@ -17,34 +20,14 @@ import { db, type OfflineProduct } from "@/lib/offline-db";
 export type UseOfflinePOSReturn = {
   /** Current connectivity status */
   connectionStatus: ConnectionStatus;
-  /** Number of sales waiting to be synced */
+  /** Number of legacy sale records frozen in this browser */
   pendingCount: number;
   /** Products loaded from IndexedDB (or server on first load) */
   products: OfflineProduct[];
   /** Whether the initial catalog load is in progress */
   catalogLoading: boolean;
-  /** Queue a sale for sync */
-  queueSale: (saleData: {
-    items: Array<{ product_id: string; qty: string; unit_price: string }>;
-    payments: Array<{
-      method: string;
-      amount: string;
-      provider_ref: string;
-      metadata: Record<string, string>;
-    }>;
-    tax: string;
-    discount: string;
-    total: string;
-  }) => Promise<{ localId: number; clientId: string }>;
   /** Force a catalog refresh from the server */
   refreshCatalog: () => Promise<void>;
-  /** Force a sync attempt */
-  forceSync: () => Promise<void>;
-  /** Whether a sync just completed (briefly true for toast notifications) */
-  lastSyncEvent: {
-    type: "sale_synced" | "sale_failed" | "sale_abandoned" | "sync_complete" | null;
-    data?: unknown;
-  };
 };
 
 export function useOfflinePOS(): UseOfflinePOSReturn {
@@ -52,72 +35,19 @@ export function useOfflinePOS(): UseOfflinePOSReturn {
   const [pendingCount, setPendingCount] = useState(0);
   const [products, setProducts] = useState<OfflineProduct[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(true);
-  const [lastSyncEvent, setLastSyncEvent] = useState<{
-    type: "sale_synced" | "sale_failed" | "sale_abandoned" | "sync_complete" | null;
-    data?: unknown;
-  }>({ type: null });
-
   const initializedRef = useRef(false);
 
-  // Request persistent storage
-  useEffect(() => {
-    if (typeof navigator !== "undefined" && navigator.storage && navigator.storage.persist) {
-      navigator.storage.persist().then((granted) => {
-        if (!granted) {
-          console.warn("Persistent storage not granted. Offline data is at risk.");
-        }
-      });
-    }
-  }, []);
-
-  // Prevent closing window if pending sales exist
-  useEffect(() => {
-    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (pendingCount > 0) {
-        e.preventDefault();
-        e.returnValue = "You have unsynced sales! If you leave, this data will be lost forever.";
-        return e.returnValue;
-      }
-    };
-
-    if (pendingCount > 0) {
-      window.addEventListener("beforeunload", handleBeforeUnload);
-    }
-    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, [pendingCount]);
-
-  // Initialize sync manager and load catalog
+  // Initialize connection/catalog management. It never posts pending sales.
   useEffect(() => {
     if (initializedRef.current) return;
     initializedRef.current = true;
 
     syncManager.initialize();
 
-    // Subscribe to sync events
+    // Only connection changes are relevant now; legacy queue events are disabled.
     const unsubscribe = syncManager.subscribe((event, data) => {
-      switch (event) {
-        case "status_change":
-          setConnectionStatus(data as ConnectionStatus);
-          break;
-        case "pending_count":
-          setPendingCount(data as number);
-          break;
-        case "sale_synced":
-          setLastSyncEvent({ type: "sale_synced", data });
-          // Reload products after sync to get updated stock
-          void loadProductsFromDB();
-          break;
-        case "sale_failed":
-          setLastSyncEvent({ type: "sale_failed", data });
-          break;
-        case "sale_abandoned":
-          setLastSyncEvent({ type: "sale_abandoned", data });
-          break;
-        case "sync_complete":
-          setLastSyncEvent({ type: "sync_complete" });
-          // Reload products after sync
-          void loadProductsFromDB();
-          break;
+      if (event === "status_change") {
+        setConnectionStatus(data as ConnectionStatus);
       }
     });
 
@@ -168,27 +98,6 @@ export function useOfflinePOS(): UseOfflinePOSReturn {
     }
   }
 
-  const queueSale = useCallback(
-    async (saleData: {
-      items: Array<{ product_id: string; qty: string; unit_price: string }>;
-      payments: Array<{
-        method: string;
-        amount: string;
-        provider_ref: string;
-        metadata: Record<string, string>;
-      }>;
-      tax: string;
-      discount: string;
-      total: string;
-    }) => {
-      const result = await syncManager.queueSale(saleData);
-      // Reload products from DB to reflect decremented stock
-      await loadProductsFromDB();
-      return result;
-    },
-    [],
-  );
-
   const refreshCatalog = useCallback(async () => {
     setCatalogLoading(true);
     try {
@@ -199,18 +108,11 @@ export function useOfflinePOS(): UseOfflinePOSReturn {
     }
   }, []);
 
-  const forceSync = useCallback(async () => {
-    await syncManager.syncPendingSales();
-  }, []);
-
   return {
     connectionStatus,
     pendingCount,
     products,
     catalogLoading,
-    queueSale,
     refreshCatalog,
-    forceSync,
-    lastSyncEvent,
   };
 }

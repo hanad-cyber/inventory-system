@@ -297,10 +297,10 @@ export default function AnalyticsPage() {
               <div className="p-2 bg-[var(--success-50)] rounded-[var(--radius-md)] text-[var(--success-600)]">
                 <AlertCircle size={20} />
               </div>
-              <h4 className="font-semibold text-[var(--text-primary)]">AI Signals</h4>
+              <h4 className="font-semibold text-[var(--text-primary)]">Inventory Signals</h4>
             </div>
             <p className="text-sm text-[var(--text-secondary)] leading-relaxed flex-1">
-              AI-powered insights are available on the Dashboard. Navigate there to view low stock alerts, dead stock warnings, and reorder recommendations based on your actual sales data.
+              Inventory signals are available on the Dashboard. Navigate there to view low stock alerts, dead stock warnings, and reorder recommendations based on your actual sales data.
             </p>
           </Card>
         </div>

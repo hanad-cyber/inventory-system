@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import {
   Badge,
@@ -200,7 +200,7 @@ export default function MovementsPage() {
     return { total: movements.length, todayCount: todayMoves.length, stockIn, stockOut };
   }, [movements]);
 
-  // paginatedMovements is now the server-returned page — no local slicing
+  // paginatedMovements is now the server-returned page  -  no local slicing
   const paginatedMovements = movements;
 
   const columns: Column<Movement>[] = [
@@ -265,10 +265,10 @@ export default function MovementsPage() {
       render: (m) => (
         <div>
           <p className="font-semibold text-[var(--text-primary)]">
-            {m.product_name ?? "—"}
+            {m.product_name ?? " - "}
           </p>
           <p className="text-[10px] font-mono uppercase tracking-wider mt-0.5 text-[var(--text-tertiary)]">
-            {m.product_sku ?? "—"}
+            {m.product_sku ?? " - "}
           </p>
         </div>
       ),
@@ -300,7 +300,7 @@ export default function MovementsPage() {
       sortable: false,
       render: (m) => (
         <span className="max-w-[200px] inline-block truncate text-sm text-[var(--text-secondary)]" title={m.reason}>
-          {m.reason || "—"}
+          {m.reason || " - "}
         </span>
       ),
     },
@@ -502,7 +502,7 @@ export default function MovementsPage() {
                           {selectedInProduct.name}
                         </span>
                         <span className="text-[10px] font-mono text-[var(--success-600)]">
-                          {selectedInProduct.sku} · {selectedInProduct.quantity_on_hand ?? 0} on hand
+                          {selectedInProduct.sku} - {selectedInProduct.quantity_on_hand ?? 0} on hand
                         </span>
                       </div>
                       {selectedInSuggestion && (
@@ -630,7 +630,7 @@ export default function MovementsPage() {
                           {selectedOutProduct.name}
                         </span>
                         <span className="text-[10px] font-mono text-[var(--danger-600)]">
-                          {selectedOutProduct.sku} · {selectedOutProduct.quantity_on_hand ?? 0} on hand
+                          {selectedOutProduct.sku} - {selectedOutProduct.quantity_on_hand ?? 0} on hand
                         </span>
                       </div>
                       {Number(issue.qty) > Number(selectedOutProduct.quantity_on_hand ?? 0) && (
@@ -754,7 +754,7 @@ export default function MovementsPage() {
           {totalPages > 1 && (
             <div className="flex items-center justify-between px-5 py-3 border-t border-[var(--border-subtle)] bg-[var(--gray-25)]">
               <p className="text-xs text-[var(--text-tertiary)]">
-                Page {historyPage} of {totalPages} · Showing {((historyPage - 1) * PAGE_SIZE) + 1}–{Math.min(historyPage * PAGE_SIZE, totalCount)} of {totalCount}
+                Page {historyPage} of {totalPages} - Showing {((historyPage - 1) * PAGE_SIZE) + 1}-{Math.min(historyPage * PAGE_SIZE, totalCount)} of {totalCount}
               </p>
               <div className="flex gap-1.5">
                 <Button

@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import {
   Badge,
@@ -109,7 +109,7 @@ function formatOrderLine(line: PurchaseOrderLine) {
 }
 
 function formatShortDate(value?: string | null) {
-  if (!value) return "—";
+  if (!value) return " - ";
   return new Date(value).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
 
@@ -347,7 +347,7 @@ export default function PurchaseOrdersPage() {
           <div className="w-7 h-7 rounded-lg bg-[var(--primary-50)] flex items-center justify-center text-[10px] font-bold text-[var(--primary-700)] flex-shrink-0">
             {(order.supplier_name || "?")[0].toUpperCase()}
           </div>
-          <span className="text-sm font-medium text-[var(--text-primary)] truncate">{order.supplier_name || "—"}</span>
+          <span className="text-sm font-medium text-[var(--text-primary)] truncate">{order.supplier_name || " - "}</span>
         </div>
       ),
     },
@@ -470,7 +470,7 @@ export default function PurchaseOrdersPage() {
 
       <Card className="!p-0 overflow-hidden">
         <div className="border-b border-[var(--border-subtle)] bg-[var(--primary-50)]/60 px-5 py-3 text-xs text-[var(--primary-800)]">
-          <span className="font-bold">Flow:</span> Create order → receive delivered items → inventory increases automatically. Delivery shows early, on time, late, or overdue when an expected date is set.
+          <span className="font-bold">Flow:</span> Create an order, receive delivered items, and inventory increases automatically. Delivery shows early, on time, late, or overdue when an expected date is set.
         </div>
         <div className="flex flex-col gap-4 border-b border-[var(--border-subtle)] p-5 xl:flex-row xl:items-center xl:justify-between">
           <div className="grid w-full gap-3 sm:grid-cols-[minmax(0,1fr)_200px] xl:max-w-2xl">
@@ -666,7 +666,7 @@ export default function PurchaseOrdersPage() {
         open={Boolean(receiveOrder)}
         onClose={() => !saving && setReceiveOrder(null)}
         title="Receive Purchase Order"
-        subtitle={receiveOrder ? `${receiveOrder.order_no} · ${receiveOrder.supplier_name ?? ""}` : ""}
+        subtitle={receiveOrder ? `${receiveOrder.order_no} - ${receiveOrder.supplier_name ?? ""}` : ""}
         size="lg"
         footer={
           <>

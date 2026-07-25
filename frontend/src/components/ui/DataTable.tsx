@@ -119,7 +119,7 @@ export function DataTable<T extends object>({
   }
 
   return (
-    <div className="overflow-x-auto">
+    <div className="overflow-x-auto rounded-[var(--radius-lg)] border border-[var(--border-subtle)]">
       <table className="w-full text-sm" style={{ borderCollapse: "separate", borderSpacing: 0 }}>
         <thead>
           <tr>
@@ -127,7 +127,7 @@ export function DataTable<T extends object>({
               <th
                 key={col.key}
                 className={clsx(
-                  "px-3 py-2.5 text-xs font-semibold uppercase tracking-wider whitespace-nowrap",
+                  "sticky top-0 z-10 px-3 py-2.5 text-xs font-semibold uppercase tracking-wider whitespace-nowrap",
                   col.sortable && "cursor-pointer select-none",
                   col.align === "right"
                     ? "text-right"
@@ -138,6 +138,7 @@ export function DataTable<T extends object>({
                 style={{
                   color: "var(--text-tertiary)",
                   borderBottom: "1px solid var(--border-default)",
+                  background: "var(--surface-raised)",
                   width: col.width,
                 }}
                 onClick={col.sortable ? () => handleSort(col.key) : undefined}
@@ -176,7 +177,7 @@ export function DataTable<T extends object>({
                 <td
                   key={col.key}
                   className={clsx(
-                    "px-3 py-3 whitespace-nowrap",
+                    "px-3 py-3 whitespace-nowrap align-middle",
                     col.align === "right"
                       ? "text-right"
                       : col.align === "center"

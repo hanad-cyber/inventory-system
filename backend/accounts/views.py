@@ -14,9 +14,17 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from inventory.services import log_audit
 from .models import ROLE_PERMISSIONS, User, UserRole
 from .permissions import RequirePermission
+from .pin_security import verify_cashier_terminal_pin
+from .pos_sessions import (
+    clear_pos_session_cookie,
+    create_pos_session,
+    revoke_pos_session_from_request,
+    set_pos_session_cookie,
+)
 from .serializers import (
     CashierLoginSerializer,
     LoginSerializer,
+    SelfSecurityUpdateSerializer,
     UserCreateSerializer,
     UserSerializer,
     UserUpdateSerializer,
@@ -50,6 +58,7 @@ def _set_auth_cookies(response, refresh):
 def _clear_auth_cookies(response):
     response.delete_cookie(settings.JWT_COOKIE_ACCESS)
     response.delete_cookie(settings.JWT_COOKIE_REFRESH)
+    clear_pos_session_cookie(response)
 
 
 class LoginView(APIView):
@@ -67,10 +76,24 @@ class LoginView(APIView):
         if user is None or not user.is_active:
             return Response({"detail": "Invalid credentials"}, status=status.HTTP_401_UNAUTHORIZED)
 
+        # A standard workspace login must never unlock a cash register.
+        # Clear any stale terminal cookie as well, which matters on a shared PC.
+        if user.role == UserRole.CASHIER:
+            revoke_pos_session_from_request(request)
+            response = Response(
+                {"detail": "Cashiers must use cashier terminal login with their PIN."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+            _clear_auth_cookies(response)
+            return response
+
+        revoke_pos_session_from_request(request)
+
         refresh = RefreshToken.for_user(user)
         refresh._user = user
         response = Response(UserSerializer(user).data)
         _set_auth_cookies(response, refresh)
+        clear_pos_session_cookie(response)
         log_audit(user, "user_login", "User", user.id, {"email": user.email})
         return response
 
@@ -88,20 +111,16 @@ class CashierLoginView(APIView):
         pin = serializer.validated_data["pin"]
 
         user = authenticate(request, email=email, password=password)
-        
-        if user is None:
-            return Response({"detail": "Invalid email or password"}, status=status.HTTP_401_UNAUTHORIZED)
-            
-        if not user.is_active:
-            return Response({"detail": "Account is disabled"}, status=status.HTTP_401_UNAUTHORIZED)
+        if user is None or not user.is_active:
+            return Response({"detail": "Invalid credentials"}, status=status.HTTP_401_UNAUTHORIZED)
 
         # ── CRITICAL: Role Permission for POS ──
-        # Allow Admin, Manager, and Cashier roles to access the POS terminal.
-        allowed_pos_roles = {UserRole.ADMIN, UserRole.MANAGER, UserRole.CASHIER}
-        if user.role not in allowed_pos_roles:
+        # The POS terminal is deliberately cashier-only. Managers approve
+        # exceptions through their separate manager workflow.
+        if user.role != UserRole.CASHIER:
             return Response(
-                {"detail": f"Your role ({user.get_role_display()}) does not have access to the POS terminal."},
-                status=status.HTTP_403_FORBIDDEN
+                {"detail": "Only cashier accounts can sign in to a POS terminal."},
+                status=status.HTTP_403_FORBIDDEN,
             )
 
         if not user.cashier_pin_hash:
@@ -110,16 +129,39 @@ class CashierLoginView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        from django.contrib.auth.hashers import check_password
+        pin_verification = verify_cashier_terminal_pin(user, pin)
+        if pin_verification.locked:
+            return Response(
+                {"detail": "Cashier PIN is temporarily locked. Try again later or contact an administrator."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
 
-        if not check_password(pin, user.cashier_pin_hash):
+        if not pin_verification.valid:
             return Response({"detail": "Invalid cashier PIN"}, status=status.HTTP_401_UNAUTHORIZED)
 
+        # Replace any terminal unlock already held by this browser. This is
+        # essential on a shared register and prevents session fixation.
+        revoke_pos_session_from_request(request)
+        pos_session_token = create_pos_session(user)
         refresh = RefreshToken.for_user(user)
         refresh._user = user
         response = Response({"user": UserSerializer(user).data})
         _set_auth_cookies(response, refresh)
-        log_audit(user, "cashier_login", "User", user.id, {"email": user.email})
+        set_pos_session_cookie(response, pos_session_token)
+        log_audit(user, "pos_session_started", "User", user.id, {"email": user.email})
+        return response
+
+
+class PosLockView(APIView):
+    """Lock only the current POS terminal, leaving normal account access intact."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        revoke_pos_session_from_request(request)
+        response = Response({"detail": "POS terminal locked"})
+        clear_pos_session_cookie(response)
+        log_audit(request.user, "pos_session_locked", "User", request.user.id, {"email": request.user.email})
         return response
 
 
@@ -168,6 +210,7 @@ class LogoutView(APIView):
 
     def post(self, request):
         user = request.user
+        revoke_pos_session_from_request(request)
         token_value = request.COOKIES.get(settings.JWT_COOKIE_REFRESH) or request.data.get("refresh")
         if token_value:
             try:
@@ -185,6 +228,39 @@ class MeView(APIView):
 
     def get(self, request):
         return Response(UserSerializer(request.user).data)
+
+
+class SelfSecurityUpdateView(APIView):
+    """Allow a user to rotate only their own password and manager PIN."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def _update_security(self, request):
+        serializer = SelfSecurityUpdateSerializer(data=request.data, context={"user": request.user})
+        serializer.is_valid(raise_exception=True)
+        password_changed = "new_password" in serializer.validated_data
+        approval_pin_changed = "approval_pin" in serializer.validated_data
+
+        with transaction.atomic():
+            user = serializer.save()
+            log_audit(
+                user,
+                "user_security_updated",
+                "User",
+                user.id,
+                {
+                    "password_changed": password_changed,
+                    "approval_pin_changed": approval_pin_changed,
+                },
+            )
+
+        return Response(UserSerializer(user).data)
+
+    def post(self, request):
+        return self._update_security(request)
+
+    def patch(self, request):
+        return self._update_security(request)
 
 
 class UserViewSet(viewsets.ModelViewSet):

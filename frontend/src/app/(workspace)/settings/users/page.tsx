@@ -41,6 +41,7 @@ type UserFormState = {
   is_active: boolean;
   password: string;
   cashier_pin: string;
+  approval_pin: string;
 };
 
 type UserRequestPayload = {
@@ -52,6 +53,7 @@ type UserRequestPayload = {
   is_active: boolean;
   password?: string;
   cashier_pin?: string;
+  approval_pin?: string;
 };
 
 const emptyForm: UserFormState = {
@@ -63,6 +65,7 @@ const emptyForm: UserFormState = {
   is_active: true,
   password: "",
   cashier_pin: "",
+  approval_pin: "",
 };
 
 function getInitials(first: string, last: string, username: string): string {
@@ -117,6 +120,15 @@ export default function UsersSettingsPage() {
   const [deleteTarget, setDeleteTarget] = useState<User | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  // Managers set their own approval PIN.  This deliberately uses a separate
+  // endpoint from team administration so another manager never needs to know
+  // or handle this manager's credential.
+  const [selfSecurityOpen, setSelfSecurityOpen] = useState(false);
+  const [selfSecuritySaving, setSelfSecuritySaving] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [newApprovalPin, setNewApprovalPin] = useState("");
+
   const loadUsers = useCallback(async () => {
     setLoading(true);
     try {
@@ -167,6 +179,11 @@ export default function UsersSettingsPage() {
   };
 
   const openEditModal = (user: User) => {
+    if (user.id === currentUser.id && currentUser.role === "manager") {
+      setSelfSecurityOpen(true);
+      return;
+    }
+
     setEditingUser(user);
     setForm({
       email: user.email,
@@ -177,6 +194,7 @@ export default function UsersSettingsPage() {
       is_active: user.is_active,
       password: "",
       cashier_pin: "",
+      approval_pin: "",
     });
     setImageFile(null);
     setImagePreview(resolveMediaUrl(user.profile_image));
@@ -195,6 +213,55 @@ export default function UsersSettingsPage() {
     setDeleteOpen(false);
     setDeleteTarget(null);
   };
+
+  const closeSelfSecurityModal = () => {
+    if (selfSecuritySaving) return;
+    setSelfSecurityOpen(false);
+    setCurrentPassword("");
+    setNewPassword("");
+    setNewApprovalPin("");
+  };
+
+  async function saveSelfSecurity() {
+    if (!currentPassword) {
+      addToast("error", "Enter your current password to change manager credentials.");
+      return;
+    }
+    if (!newPassword && !newApprovalPin) {
+      addToast("error", "Enter a new approval PIN, a new password, or both.");
+      return;
+    }
+    if (newPassword && newPassword.length < 8) {
+      addToast("error", "Your new password must be at least 8 characters.");
+      return;
+    }
+    if (newApprovalPin && (newApprovalPin.length < 4 || newApprovalPin.length > 6)) {
+      addToast("error", "Your manager approval PIN must be 4 to 6 digits.");
+      return;
+    }
+
+    setSelfSecuritySaving(true);
+    try {
+      await apiRequest("/auth/me/security", {
+        method: "PATCH",
+        body: {
+          current_password: currentPassword,
+          ...(newPassword ? { new_password: newPassword } : {}),
+          ...(newApprovalPin ? { approval_pin: newApprovalPin } : {}),
+        },
+      });
+      addToast("success", "Your manager credentials were updated.");
+      setSelfSecurityOpen(false);
+    } catch (err) {
+      addToast("error", getErrorMessage(err));
+    } finally {
+      // Never retain either secret after an attempt.
+      setCurrentPassword("");
+      setNewPassword("");
+      setNewApprovalPin("");
+      setSelfSecuritySaving(false);
+    }
+  }
 
   function handleImageChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0] ?? null;
@@ -215,6 +282,7 @@ export default function UsersSettingsPage() {
       ...prev,
       role,
       cashier_pin: role === "cashier" ? prev.cashier_pin : "",
+      approval_pin: role === "manager" ? prev.approval_pin : "",
     }));
   }
 
@@ -239,6 +307,12 @@ export default function UsersSettingsPage() {
         payload.cashier_pin = "";
       }
 
+      if (form.approval_pin.trim()) {
+        payload.approval_pin = form.approval_pin;
+      } else if (editingUser?.role === "manager" && form.role !== "manager") {
+        payload.approval_pin = "";
+      }
+
       return payload;
     }
 
@@ -260,6 +334,12 @@ export default function UsersSettingsPage() {
       payload.append("cashier_pin", "");
     }
 
+    if (form.approval_pin.trim()) {
+      payload.append("approval_pin", form.approval_pin);
+    } else if (editingUser?.role === "manager" && form.role !== "manager") {
+      payload.append("approval_pin", "");
+    }
+
     payload.append("profile_image", imageFile);
 
     return payload;
@@ -279,6 +359,9 @@ export default function UsersSettingsPage() {
     }
     if (form.role === "cashier" && (!editingUser || editingUser.role !== "cashier") && !form.cashier_pin.trim()) {
       errors.cashier_pin = "Cashier accounts need a PIN";
+    }
+    if (form.role === "manager" && (!editingUser || editingUser.role !== "manager") && !form.approval_pin.trim()) {
+      errors.approval_pin = "Manager accounts need an approval PIN";
     }
     setFormErrors(errors);
     return Object.keys(errors).length === 0;
@@ -467,9 +550,16 @@ export default function UsersSettingsPage() {
               Create, update, suspend, or remove user accounts from one place.
             </p>
           </div>
-          <Button onClick={openCreateModal} icon={<UserPlus size={16} />}>
-            Invite User
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            {currentUser.role === "manager" && (
+              <Button variant="secondary" onClick={() => setSelfSecurityOpen(true)} icon={<ShieldCheck size={16} />}>
+                My approval PIN
+              </Button>
+            )}
+            <Button onClick={openCreateModal} icon={<UserPlus size={16} />}>
+              Invite User
+            </Button>
+          </div>
         </div>
 
         <div className="flex flex-col gap-3 p-5 border-b border-[var(--border-subtle)] sm:flex-row sm:items-center sm:justify-between">
@@ -664,6 +754,27 @@ export default function UsersSettingsPage() {
                 error={formErrors.cashier_pin}
               />
             )}
+
+            {form.role === "manager" && (
+              <Input
+                label="Manager Approval PIN"
+                type="password"
+                placeholder="e.g. 1234"
+                maxLength={6}
+                value={form.approval_pin}
+                inputMode="numeric"
+                onChange={(e) => {
+                  setForm({
+                    ...form,
+                    approval_pin: sanitizeNumericInput(e.target.value, { allowDecimal: false }),
+                  });
+                  setFormErrors((prev) => ({ ...prev, approval_pin: "" }));
+                }}
+                required={!editingUser || editingUser.role !== "manager"}
+                helperText={editingUser ? "Leave blank to keep the current approval PIN." : "Required when this manager approves a cashier discount."}
+                error={formErrors.approval_pin}
+              />
+            )}
           </div>
 
           <Switch
@@ -673,6 +784,55 @@ export default function UsersSettingsPage() {
             onChange={(checked) => setForm({ ...form, is_active: checked })}
           />
         </form>
+      </Modal>
+
+      <Modal
+        open={selfSecurityOpen}
+        onClose={closeSelfSecurityModal}
+        title="My manager credentials"
+        subtitle="Use your current password to set or rotate your limited-scope approval PIN."
+        size="sm"
+        footer={
+          <>
+            <Button variant="ghost" onClick={closeSelfSecurityModal} disabled={selfSecuritySaving}>
+              Cancel
+            </Button>
+            <Button variant="primary" onClick={() => void saveSelfSecurity()} loading={selfSecuritySaving}>
+              Save credentials
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <Input
+            label="Current password"
+            type="password"
+            value={currentPassword}
+            onChange={(event) => setCurrentPassword(event.target.value)}
+            autoComplete="current-password"
+            required
+          />
+          <Input
+            label="New manager approval PIN"
+            type="password"
+            placeholder="4 to 6 digits"
+            value={newApprovalPin}
+            maxLength={6}
+            inputMode="numeric"
+            onChange={(event) => setNewApprovalPin(sanitizeNumericInput(event.target.value, { allowDecimal: false }))}
+            autoComplete="off"
+            helperText="This PIN can approve discounts only; it is not your workspace password."
+          />
+          <Input
+            label="New workspace password (optional)"
+            type="password"
+            placeholder="At least 8 characters"
+            value={newPassword}
+            onChange={(event) => setNewPassword(event.target.value)}
+            autoComplete="new-password"
+            helperText="Leave blank if you only need to change the approval PIN."
+          />
+        </div>
       </Modal>
 
       <Modal

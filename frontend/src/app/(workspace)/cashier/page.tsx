@@ -1,11 +1,12 @@
-"use client";
+﻿"use client";
 
 import { Button, Card, Input, Modal, useToast } from "@/components/ui";
+import { useWorkspaceAccess } from "@/components/workspace-shell";
 import { apiRequest } from "@/lib/api";
 import { formatCurrency } from "@/lib/currency";
 import { getErrorMessage } from "@/lib/types";
 import { useOfflinePOS } from "@/lib/use-offline-pos";
-import { useServiceWorker, requestBackgroundSync } from "@/lib/use-service-worker";
+import { useServiceWorker } from "@/lib/use-service-worker";
 import clsx from "clsx";
 import {
   CheckCircle2,
@@ -29,11 +30,13 @@ import {
 } from "lucide-react";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { sanitizeNumericInput } from "@/lib/form-validation";
+import { useRouter } from "next/navigation";
 
 type CartItem = {
   product_id: string;
   qty: string;
   unit_price: string;
+  serial_numbers?: string[];
 };
 
 type ProductOption = {
@@ -43,10 +46,21 @@ type ProductOption = {
   selling_price: string;
   quantity_on_hand?: string;
   is_active?: boolean;
+  requires_serial_number?: boolean;
 };
 
 type ShiftStatus = "unknown" | "open" | "closed";
-type ReceiptMode = "server" | "queued";
+
+type DiscountApproval = {
+  id: string;
+  approved_subtotal: string;
+  tax_amount: string;
+  discount_amount: string;
+  reason: string;
+  expires_at: string;
+  approved_by_email: string;
+  total_after_discount: string;
+};
 
 type ReceiptSale = {
   id: string;
@@ -86,6 +100,10 @@ function sanitizeCartItems(rawValue: unknown): CartItem[] {
     const qty = typeof (item as CartItem).qty === "string" ? Number((item as CartItem).qty) : Number.NaN;
     const unitPrice =
       typeof (item as CartItem).unit_price === "string" ? Number((item as CartItem).unit_price) : Number.NaN;
+    const rawSerialNumbers = (item as CartItem).serial_numbers;
+    const serialNumbers = Array.isArray(rawSerialNumbers)
+      ? rawSerialNumbers.filter((value): value is string => typeof value === "string")
+      : [];
 
     if (!productId || !Number.isFinite(qty) || qty <= 0 || !Number.isFinite(unitPrice) || unitPrice < 0) {
       continue;
@@ -97,6 +115,7 @@ function sanitizeCartItems(rawValue: unknown): CartItem[] {
         product_id: productId,
         qty: String(Number(existing.qty) + qty),
         unit_price: String(unitPrice),
+        serial_numbers: [...(existing.serial_numbers ?? []), ...serialNumbers],
       });
       continue;
     }
@@ -105,29 +124,43 @@ function sanitizeCartItems(rawValue: unknown): CartItem[] {
       product_id: productId,
       qty: String(qty),
       unit_price: String(unitPrice),
+      serial_numbers: serialNumbers,
     });
   }
 
   return Array.from(groupedItems.values());
 }
 
+function isTerminalSessionMessage(message: string): boolean {
+  const normalized = message.toLowerCase();
+  return (
+    normalized.includes("pos is locked") ||
+    normalized.includes("pos terminal session") ||
+    normalized.includes("only cashier accounts can operate a pos terminal") ||
+    normalized.includes("authentication credentials were not provided") ||
+    normalized.includes("given token not valid") ||
+    normalized.includes("token is invalid or expired") ||
+    normalized.includes("invalid refresh token")
+  );
+}
+
 export default function CashierPage() {
   const { addToast } = useToast();
+  const router = useRouter();
+  const currentUser = useWorkspaceAccess();
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const cartStorageKey = `${CART_STORAGE_KEY}:${currentUser.id}`;
 
-  // Offline-first hook
+  // Server-authoritative catalog hook. Legacy offline sales remain frozen.
   const {
     connectionStatus,
     pendingCount,
     products: offlineProducts,
     catalogLoading,
-    queueSale,
     refreshCatalog,
-    forceSync,
-    lastSyncEvent,
   } = useOfflinePOS();
 
-  // Register service worker for background sync
+  // Retire any legacy POS sync worker; this hook never registers a new worker.
   useServiceWorker();
 
   // Map offline products to the ProductOption shape used by the rest of the page
@@ -140,6 +173,7 @@ export default function CashierPage() {
         selling_price: p.selling_price,
         quantity_on_hand: p.quantity_on_hand,
         is_active: p.is_active,
+        requires_serial_number: p.requires_serial_number,
       })),
     [offlineProducts],
   );
@@ -148,7 +182,14 @@ export default function CashierPage() {
   const [items, setItems] = useState<CartItem[]>([]);
   const [paymentAmount, setPaymentAmount] = useState("");
   const [taxAmount, setTaxAmount] = useState("");
-  const [discountAmount, setDiscountAmount] = useState("");
+  const [discountApproval, setDiscountApproval] = useState<DiscountApproval | null>(null);
+  const [discountModalOpen, setDiscountModalOpen] = useState(false);
+  const [requestedDiscount, setRequestedDiscount] = useState("");
+  const [discountReason, setDiscountReason] = useState("");
+  const [managerEmail, setManagerEmail] = useState("");
+  const [managerPin, setManagerPin] = useState("");
+  const [approvingDiscount, setApprovingDiscount] = useState(false);
+  const [terminalLocked, setTerminalLocked] = useState(false);
 
   // Shift State
   const [openingFloat, setOpeningFloat] = useState("");
@@ -158,7 +199,6 @@ export default function CashierPage() {
   const [loading, setLoading] = useState(false);
   const [receiptId, setReceiptId] = useState("");
   const [receiptNo, setReceiptNo] = useState("");
-  const [receiptMode, setReceiptMode] = useState<ReceiptMode | null>(null);
   const [printing, setPrinting] = useState(false);
   const [receiptModalOpen, setReceiptModalOpen] = useState(false);
   const [lastSaleTotal, setLastSaleTotal] = useState(0);
@@ -180,10 +220,15 @@ export default function CashierPage() {
   const totalQty = useMemo(() => items.reduce((acc, item) => acc + Number(item.qty || 0), 0), [items]);
 
   const parsedTaxAmount = Number(taxAmount || 0);
-  const parsedDiscountAmount = Number(discountAmount || 0);
   const taxValue = Number.isFinite(parsedTaxAmount) ? (subtotal * parsedTaxAmount) / 100 : 0;
-  const discountValue = Number.isFinite(parsedDiscountAmount) ? parsedDiscountAmount : 0;
-  const grandTotal = Math.max(0, subtotal + taxValue - discountValue);
+  const approvalSubtotal = Number(discountApproval?.approved_subtotal ?? subtotal);
+  const approvalTax = Number(discountApproval?.tax_amount ?? taxValue);
+  const discountValue = Number(discountApproval?.discount_amount ?? 0);
+  const approvedTotal = Number(discountApproval?.total_after_discount ?? subtotal + taxValue);
+  const summarySubtotal = Number.isFinite(approvalSubtotal) ? approvalSubtotal : subtotal;
+  const summaryTax = Number.isFinite(approvalTax) ? approvalTax : taxValue;
+  const grandTotal = Number.isFinite(approvedTotal) ? approvedTotal : subtotal + taxValue;
+  const cartLockedByApproval = discountApproval !== null;
   const tenderedPaymentUsd = useMemo(() => {
     if (!paymentAmount.trim()) {
       return grandTotal;
@@ -230,6 +275,11 @@ export default function CashierPage() {
   }
 
   function addProductToCart(product: ProductOption) {
+    if (cartLockedByApproval) {
+      addToast("info", "This cart has a manager-approved discount. Cancel the approval before changing it.");
+      return;
+    }
+
     const available = getAvailableQuantity(product.id);
     if (!isProductSelectable(product.id)) {
       addToast("error", "This product is out of stock or inactive.");
@@ -260,38 +310,39 @@ export default function CashierPage() {
         product_id: product.id,
         qty: "1",
         unit_price: product.selling_price,
+        serial_numbers: product.requires_serial_number ? [] : undefined,
       },
     ]);
   }
 
-  // Notify cashier about sync events
-  useEffect(() => {
-    if (lastSyncEvent.type === "sale_synced") {
-      const data = lastSyncEvent.data as { localId?: number; serverId?: string; receiptNo?: string } | undefined;
-      if (data?.receiptNo && data.receiptNo !== "duplicate") {
-        addToast("success", `Offline sale synced → Receipt #${data.receiptNo.slice(0, 8)}`);
-        if (receiptMode === "queued" && receiptId === String(data.localId) && data.serverId) {
-          setReceiptId(data.serverId);
-          setReceiptNo(data.receiptNo);
-          setReceiptMode("server");
-        }
-      }
-    } else if (lastSyncEvent.type === "sale_failed") {
-      const data = lastSyncEvent.data as { error?: string } | undefined;
-      addToast("error", `Sync failed: ${data?.error ?? "Unknown error"}`);
-    } else if (lastSyncEvent.type === "sale_abandoned") {
-      const data = lastSyncEvent.data as { total?: string; error?: string; retries?: number } | undefined;
-      addToast(
-        "error",
-        `⚠ CRITICAL: Offline sale of ${formatCurrency(data?.total)} permanently failed after ${data?.retries ?? 10} attempts. Please record this sale manually and inform a manager. Reason: ${data?.error ?? "Unknown"}`,
-      );
-    }
-  }, [lastSyncEvent, addToast, receiptId, receiptMode]);
+  function parseSerialNumbers(value: string): string[] {
+    return value
+      .split(/[\n,]+/)
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+  }
 
-  // loadProducts is now handled by the offline hook — this is kept for backward compat
+  function updateSerialNumbers(index: number, value: string) {
+    if (cartLockedByApproval) {
+      addToast("info", "This cart has a manager-approved discount. Cancel the approval before changing it.");
+      return;
+    }
+
+    const serialNumbers = parseSerialNumbers(value);
+    setItems((prev) =>
+      prev.map((entry, itemIndex) =>
+        itemIndex === index ? { ...entry, serial_numbers: serialNumbers } : entry,
+      ),
+    );
+  }
+
+  // Cart data is scoped to the signed-in cashier so one person's unfinished
+  // order cannot appear when another cashier unlocks the terminal.
   useEffect(() => {
+    setCartLoaded(false);
+    setItems([]);
     try {
-      const saved = localStorage.getItem(CART_STORAGE_KEY);
+      const saved = localStorage.getItem(cartStorageKey);
       if (!saved) {
         setCartLoaded(true);
         return;
@@ -303,7 +354,7 @@ export default function CashierPage() {
       console.error("Failed to load cart", error);
     }
     setCartLoaded(true);
-  }, []);
+  }, [cartStorageKey]);
 
   // ── Query backend for current shift status on mount ──
   useEffect(() => {
@@ -311,13 +362,25 @@ export default function CashierPage() {
       try {
         const data = await apiRequest<{ shift_status: string }>("/pos/shift/status");
         setShiftStatus(data.shift_status === "open" ? "open" : "closed");
-      } catch {
-        // If the endpoint fails (e.g. network error), leave as unknown
+      } catch (error) {
+        const message = getErrorMessage(error);
+        if (isTerminalSessionMessage(message)) {
+          setTerminalLocked(true);
+          setItems([]);
+          try {
+            localStorage.removeItem(cartStorageKey);
+          } catch {
+            // Redirecting to the protected cashier login is still required.
+          }
+          router.replace("/cashier-login");
+          return;
+        }
+        // If the endpoint fails (for example, a network error), leave as unknown.
         setShiftStatus("unknown");
       }
     }
     void fetchShiftStatus();
-  }, []);
+  }, [cartStorageKey, router]);
 
   const shiftBlocked = shiftStatus !== "open";
 
@@ -328,11 +391,34 @@ export default function CashierPage() {
     }
 
     try {
-      localStorage.setItem(CART_STORAGE_KEY, JSON.stringify(items));
+      localStorage.setItem(cartStorageKey, JSON.stringify(items));
     } catch (error) {
       console.error("Failed to save cart", error);
     }
-  }, [items, cartLoaded]);
+  }, [items, cartLoaded, cartStorageKey]);
+
+  // The browser never owns the selling price. Keep an editable cart aligned
+  // with the most recently fetched catalog so a normal cash sale does not
+  // calculate payment from an old cached price. A manager-approved cart stays
+  // frozen; the server will reject it if its approved price later changes.
+  useEffect(() => {
+    if (cartLockedByApproval || products.length === 0) {
+      return;
+    }
+
+    setItems((previousItems) => {
+      let repriced = false;
+      const nextItems = previousItems.map((item) => {
+        const product = products.find((entry) => entry.id === item.product_id);
+        if (!product || product.is_active === false || item.unit_price === product.selling_price) {
+          return item;
+        }
+        repriced = true;
+        return { ...item, unit_price: product.selling_price };
+      });
+      return repriced ? nextItems : previousItems;
+    });
+  }, [cartLockedByApproval, products]);
 
   // Warn before closing/navigating when cart has items
   useEffect(() => {
@@ -345,6 +431,11 @@ export default function CashierPage() {
   }, [items.length]);
 
   function adjustQty(index: number, delta: number) {
+    if (cartLockedByApproval) {
+      addToast("info", "This cart has a manager-approved discount. Cancel the approval before changing it.");
+      return;
+    }
+
     const item = items[index];
     if (!item) {
       return;
@@ -372,6 +463,10 @@ export default function CashierPage() {
   }
 
   function removeItem(index: number) {
+    if (cartLockedByApproval) {
+      addToast("info", "This cart has a manager-approved discount. Cancel the approval before changing it.");
+      return;
+    }
     setItems((prev) => prev.filter((_, idx) => idx !== index));
   }
 
@@ -380,6 +475,128 @@ export default function CashierPage() {
       return `${Date.now()}-${crypto.randomUUID()}`;
     }
     return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  }
+
+  function saleItemsPayload() {
+    return items.map((item) => ({
+      product_id: item.product_id,
+      qty: item.qty,
+      ...(item.serial_numbers?.length ? { serial_numbers: item.serial_numbers } : {}),
+    }));
+  }
+
+  function clearTerminalCartAndReturnToLogin(message: string) {
+    setTerminalLocked(true);
+    setItems([]);
+    setPaymentAmount("");
+    setTaxAmount("");
+    setDiscountApproval(null);
+    try {
+      localStorage.removeItem(cartStorageKey);
+    } catch {
+      // A browser storage failure must not prevent a terminal from locking.
+    }
+    addToast("info", `${message} Sign in again with your cashier PIN.`);
+    router.replace("/cashier-login");
+  }
+
+  function handleTerminalSessionError(error: unknown): boolean {
+    const message = getErrorMessage(error);
+    if (!isTerminalSessionMessage(message)) {
+      return false;
+    }
+    clearTerminalCartAndReturnToLogin(message);
+    return true;
+  }
+
+  function resetManagerApprovalForm() {
+    setRequestedDiscount("");
+    setDiscountReason("");
+    setManagerEmail("");
+    setManagerPin("");
+  }
+
+  function closeDiscountModal() {
+    if (approvingDiscount) {
+      return;
+    }
+    setDiscountModalOpen(false);
+    resetManagerApprovalForm();
+  }
+
+  function cancelDiscountApproval() {
+    setDiscountApproval(null);
+    addToast("info", "Manager discount approval cancelled. The cart can be edited again.");
+  }
+
+  async function requestManagerDiscount() {
+    if (items.length === 0) {
+      addToast("error", "Add at least one item before requesting a discount.");
+      return;
+    }
+    if (connectionStatus !== "online") {
+      addToast("error", "Manager discounts need a live connection and cannot be approved offline.");
+      return;
+    }
+
+    const requestedAmount = Number(requestedDiscount);
+    if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+      addToast("error", "Enter a valid discount amount.");
+      return;
+    }
+    if (requestedAmount >= subtotal) {
+      addToast("error", "A manager discount must be less than the merchandise subtotal. Free sales are not allowed.");
+      return;
+    }
+    if (discountReason.trim().length < 3) {
+      addToast("error", "Enter a short reason for the discount.");
+      return;
+    }
+    if (!managerEmail.trim() || !managerPin) {
+      addToast("error", "The manager must enter their email and approval PIN.");
+      return;
+    }
+
+    setApprovingDiscount(true);
+    try {
+      const approval = await apiRequest<DiscountApproval>("/pos/discount-approvals", {
+        method: "POST",
+        body: {
+          items: saleItemsPayload(),
+          tax: taxValue.toFixed(2),
+          discount: requestedAmount.toFixed(2),
+          reason: discountReason.trim(),
+          manager_email: managerEmail.trim(),
+          manager_pin: managerPin,
+        },
+      });
+      setDiscountApproval(approval);
+      setDiscountModalOpen(false);
+      resetManagerApprovalForm();
+      addToast("success", `Discount approved by ${approval.approved_by_email}. The cart is now locked until sale or cancellation.`);
+    } catch (error) {
+      if (!handleTerminalSessionError(error)) {
+        addToast("error", getErrorMessage(error));
+      }
+    } finally {
+      // Never retain a manager approval PIN after an approval attempt.
+      setManagerPin("");
+      setApprovingDiscount(false);
+    }
+  }
+
+  async function lockTerminal() {
+    setLoading(true);
+    try {
+      await apiRequest<{ detail: string }>("/auth/pos/lock", { method: "POST", body: {} });
+      clearTerminalCartAndReturnToLogin("POS terminal locked.");
+    } catch (error) {
+      if (!handleTerminalSessionError(error)) {
+        addToast("error", `POS could not be locked. ${getErrorMessage(error)}`);
+      }
+    } finally {
+      setLoading(false);
+    }
   }
 
   // API actions
@@ -399,7 +616,9 @@ export default function CashierPage() {
       addToast("success", successText);
       return true;
     } catch (err) {
-      addToast("error", getErrorMessage(err));
+      if (!handleTerminalSessionError(err)) {
+        addToast("error", getErrorMessage(err));
+      }
       return false;
     } finally {
       setLoading(false);
@@ -408,8 +627,16 @@ export default function CashierPage() {
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   async function executeSale() {
+    if (terminalLocked) {
+      return false;
+    }
     if (items.length === 0) {
       addToast("error", "Cannot process an empty cart");
+      return false;
+    }
+
+    if (connectionStatus !== "online") {
+      addToast("error", "Connection unavailable. Sales are paused until the server is reachable.");
       return false;
     }
 
@@ -425,56 +652,78 @@ export default function CashierPage() {
       return false;
     }
 
-    if (!Number.isFinite(parsedTaxAmount) || !Number.isFinite(parsedDiscountAmount)) {
-      addToast("error", "Tax and discount must be valid numbers.");
+    for (const item of items) {
+      const product = products.find((entry) => entry.id === item.product_id);
+      if (!product?.requires_serial_number) {
+        continue;
+      }
+
+      const qty = Number(item.qty || 0);
+      const serialNumbers = item.serial_numbers ?? [];
+      if (!Number.isInteger(qty)) {
+        addToast("error", `${product.name} requires whole-number quantities.`);
+        return false;
+      }
+      if (serialNumbers.length !== qty) {
+        addToast("error", `${product.name} requires exactly ${qty} serial number${qty === 1 ? "" : "s"}.`);
+        return false;
+      }
+      if (new Set(serialNumbers).size !== serialNumbers.length) {
+        addToast("error", `${product.name} has duplicate serial numbers.`);
+        return false;
+      }
+    }
+
+    if (!Number.isFinite(parsedTaxAmount)) {
+      addToast("error", "Tax must be a valid number.");
       return false;
     }
 
-    if (taxValue < 0 || discountValue < 0) {
-      addToast("error", "Tax and discount cannot be negative.");
+    if (taxValue < 0) {
+      addToast("error", "Tax cannot be negative.");
       return false;
     }
 
-    if (discountValue > subtotal + taxValue) {
-      addToast("error", "Discount cannot exceed the order total.");
+    if (discountApproval && Date.parse(discountApproval.expires_at) <= Date.now()) {
+      setDiscountApproval(null);
+      addToast("error", "The manager discount approval expired. Request it again before completing the sale.");
+      return false;
+    }
+
+    if (!Number.isFinite(grandTotal) || grandTotal <= 0) {
+      addToast("error", "A normal sale must have a positive total.");
       return false;
     }
 
     const formattedTax = taxValue.toFixed(2);
-    const formattedDiscount = discountValue.toFixed(2);
     const normalizedPaymentAmount = paymentAmount.trim()
       ? Number(paymentAmount)
       : grandTotal;
     const appliedPaymentAmount = Math.min(grandTotal, normalizedPaymentAmount);
     const changeDueAmount = Math.max(0, normalizedPaymentAmount - grandTotal);
 
-    if (grandTotal > 0) {
-      if (!Number.isFinite(normalizedPaymentAmount) || normalizedPaymentAmount <= 0) {
-        addToast(
-          "error",
-          "Enter a valid payment amount in dollars.",
-        );
-        return false;
-      }
+    if (!Number.isFinite(normalizedPaymentAmount) || normalizedPaymentAmount <= 0) {
+      addToast(
+        "error",
+        "Enter a valid payment amount in dollars.",
+      );
+      return false;
     }
 
-    const payments =
-      grandTotal === 0
-        ? []
-        : [
-          {
-            method: "cash",
-            amount: appliedPaymentAmount.toFixed(2),
-            provider_ref: "",
-            metadata: {
-              tender_currency: "usd",
-              tendered_amount: normalizedPaymentAmount.toFixed(2),
-              applied_amount: appliedPaymentAmount.toFixed(2),
-              change_due: changeDueAmount.toFixed(2),
-              exchange_rate: "1.00",
-            },
-          },
-        ];
+    const payments = [
+      {
+        method: "cash",
+        amount: appliedPaymentAmount.toFixed(2),
+        provider_ref: "",
+        metadata: {
+          tender_currency: "usd",
+          tendered_amount: normalizedPaymentAmount.toFixed(2),
+          applied_amount: appliedPaymentAmount.toFixed(2),
+          change_due: changeDueAmount.toFixed(2),
+          exchange_rate: "1.00",
+        },
+      },
+    ];
 
     if (payments.some((payment) => !Number.isFinite(Number(payment.amount)) || Number(payment.amount) <= 0)) {
       addToast("error", "Payment amount must be greater than zero.");
@@ -482,64 +731,60 @@ export default function CashierPage() {
     }
 
     const paymentTotal = payments.reduce((total, payment) => total + Number(payment.amount), 0);
-    if (grandTotal > 0 && grandTotal - paymentTotal > 0.001) {
+    if (grandTotal - paymentTotal > 0.001) {
       addToast("error", `Cash received must cover the grand total of ${formatCurrency(grandTotal)}.`);
       return false;
     }
 
     // Save for receipt modal
-    const saleTotal = grandTotal;
     const saleItemCount = totalQty;
     const saleChange = changeDueAmount;
     const salePayload = {
-      items,
+      items: saleItemsPayload(),
       payments,
       tax: formattedTax,
-      discount: formattedDiscount,
+      ...(discountApproval ? { discount_approval_id: discountApproval.id } : {}),
     };
 
-    // ── OFFLINE-FIRST: Queue the sale instead of sending directly ──
+    // Sales are server-authoritative. Never queue or complete a browser-only sale.
     setLoading(true);
     try {
-      if (connectionStatus === "offline") {
-        const { localId } = await queueSale({
-          ...salePayload,
-          total: grandTotal.toFixed(2),
-        });
+      const sale = await apiRequest<ReceiptSale>("/pos/sales", {
+        method: "POST",
+        headers: {
+          "X-Idempotency-Key": newIdempotencyKey(),
+        },
+        body: salePayload,
+      });
 
-        void requestBackgroundSync();
-        setReceiptId(String(localId));
-        setReceiptNo("");
-        setReceiptMode("queued");
-        addToast("info", "Sale saved offline. It must sync before a receipt can be printed.");
-      } else {
-        const sale = await apiRequest<ReceiptSale>("/pos/sales", {
-          method: "POST",
-          headers: {
-            "X-Idempotency-Key": newIdempotencyKey(),
-          },
-          body: salePayload,
-        });
-
-        setReceiptId(sale.id);
-        setReceiptNo(sale.receipt_no);
-        setReceiptMode("server");
-        void refreshCatalog();
-        addToast("success", `Sale completed. Receipt #${sale.receipt_no}`);
-      }
-      setLastSaleTotal(saleTotal);
+      setReceiptId(sale.id);
+      setReceiptNo(sale.receipt_no);
+      void refreshCatalog();
+      addToast("success", `Sale completed. Receipt #${sale.receipt_no}`);
+      setLastSaleTotal(Number(sale.total));
       setLastSaleItems(saleItemCount);
       setLastSaleChange(saleChange);
       setReceiptModalOpen(true);
       setItems([]);
       setPaymentAmount("");
       setTaxAmount("");
-      setDiscountAmount("");
+      setDiscountApproval(null);
 
 
       return true;
     } catch (err) {
-      addToast("error", getErrorMessage(err));
+      const message = getErrorMessage(err);
+      if (!handleTerminalSessionError(err)) {
+        if (discountApproval && /discount approval|cart changed|approved order total/i.test(message)) {
+          setDiscountApproval(null);
+        }
+        addToast(
+          "error",
+          message.includes("Cannot reach API")
+            ? "Connection unavailable. The sale was not completed or saved locally. Reconnect and try again."
+            : message,
+        );
+      }
       return false;
     } finally {
       setLoading(false);
@@ -552,7 +797,7 @@ export default function CashierPage() {
   }
 
   async function openShift() {
-    const success = await runAction("/pos/shift/open", { opening_float: openingFloat || "0" }, "Shift opened — register is ready");
+    const success = await runAction("/pos/shift/open", { opening_float: openingFloat || "0" }, "Shift opened - register ready");
     if (success) {
       setShiftStatus("open");
       setOpeningFloat("");
@@ -560,7 +805,7 @@ export default function CashierPage() {
   }
 
   async function closeShift() {
-    const success = await runAction("/pos/shift/close", { counted_total: countedTotal || "0" }, "Shift closed — register locked");
+    const success = await runAction("/pos/shift/close", { counted_total: countedTotal || "0" }, "Shift closed - register locked");
     if (success) {
       setShiftStatus("closed");
       setCountedTotal("");
@@ -569,8 +814,8 @@ export default function CashierPage() {
 
   // ── Receipt Printing ─────────────────────────────────────────────────
   async function printReceipt() {
-    if (receiptMode !== "server" || !receiptId) {
-      addToast("error", "This sale has not synced to the server yet. Receipt printing is disabled.");
+    if (!receiptId) {
+      addToast("error", "No server receipt is available to print.");
       return;
     }
 
@@ -709,7 +954,7 @@ export default function CashierPage() {
 
     const printWindow = window.open("", "_blank", "width=350,height=600");
     if (!printWindow) {
-      addToast("error", "Pop-up blocked — please allow pop-ups for receipt printing.");
+      addToast("error", "Pop-up blocked  -  please allow pop-ups for receipt printing.");
       return;
     }
     printWindow.document.write(html);
@@ -720,7 +965,9 @@ export default function CashierPage() {
       printWindow.print();
     };
     } catch (err) {
-      addToast("error", getErrorMessage(err));
+      if (!handleTerminalSessionError(err)) {
+        addToast("error", getErrorMessage(err));
+      }
     } finally {
       setPrinting(false);
     }
@@ -774,26 +1021,21 @@ export default function CashierPage() {
                 "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ring-1 ring-inset transition-colors",
                 connectionStatus === "online"
                   ? "bg-[var(--success-50)] text-[var(--success-700)] ring-[var(--success-200)]"
-                  : connectionStatus === "syncing"
-                    ? "bg-[var(--warning-50)] text-[var(--warning-700)] ring-[var(--warning-200)]"
-                    : "bg-[var(--danger-50)] text-[var(--danger-700)] ring-[var(--danger-200)]"
+                  : "bg-[var(--danger-50)] text-[var(--danger-700)] ring-[var(--danger-200)]"
               )}>
-                {connectionStatus === "online" ? <Wifi size={10} /> : connectionStatus === "syncing" ? <RefreshCw size={10} className="animate-spin" /> : <WifiOff size={10} />}
-                {connectionStatus === "online" ? "Online" : connectionStatus === "syncing" ? "Syncing..." : "Offline"}
+                {connectionStatus === "online" ? <Wifi size={10} /> : <WifiOff size={10} />}
+                {connectionStatus === "online" ? "Online" : "Offline - sales paused"}
               </div>
 
-              {/* Pending Sales Badge */}
+              {/* Legacy pending browser records are preserved, never auto-synced. */}
               {pendingCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => void forceSync()}
-                  disabled={connectionStatus === "offline" || connectionStatus === "syncing"}
-                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-[var(--primary-50)] text-[var(--primary-700)] ring-1 ring-inset ring-[var(--primary-200)] hover:bg-[var(--primary-100)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                  title={connectionStatus === "offline" ? "Will sync when online" : "Click to force sync"}
+                <div
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-[var(--warning-50)] text-[var(--warning-700)] ring-1 ring-inset ring-[var(--warning-200)]"
+                  title="Legacy offline records are frozen and will not be posted automatically. Contact a manager to reconcile them."
                 >
                   <CloudOff size={10} />
-                  {pendingCount} Pending
-                </button>
+                  {pendingCount} Frozen
+                </div>
               )}
 
               {/* Shift status */}
@@ -808,6 +1050,16 @@ export default function CashierPage() {
                 {shiftStatus === "open" ? <Unlock size={10} /> : shiftStatus === "closed" ? <Lock size={10} /> : <Clock size={10} />}
                 {shiftStatus === "open" ? "Shift Open" : shiftStatus === "closed" ? "Shift Closed" : "Unknown"}
               </div>
+              <button
+                type="button"
+                onClick={() => void lockTerminal()}
+                disabled={loading || terminalLocked}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-[var(--gray-100)] text-[var(--text-secondary)] ring-1 ring-inset ring-[var(--gray-200)] hover:bg-[var(--gray-200)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                title="Lock this POS terminal and require the cashier PIN again"
+              >
+                <Lock size={10} />
+                Lock POS
+              </button>
             </div>
           </div>
           <div className="relative">
@@ -832,7 +1084,7 @@ export default function CashierPage() {
               }}
               leadingIcon={<Search size={16} />}
               trailingIcon={catalogLoading ? <Loader2 size={16} className="animate-spin text-[var(--text-tertiary)]" /> : undefined}
-              disabled={catalogLoading || products.length === 0 || shiftBlocked}
+              disabled={catalogLoading || products.length === 0 || shiftBlocked || cartLockedByApproval}
             />
 
             {isDropdownOpen && (
@@ -855,7 +1107,7 @@ export default function CashierPage() {
                         <button
                           key={p.id}
                           type="button"
-                          disabled={available <= 0 || p.is_active === false}
+                          disabled={available <= 0 || p.is_active === false || cartLockedByApproval}
                           onClick={() => {
                             setSearchQuery("");
                             setIsDropdownOpen(false);
@@ -870,7 +1122,7 @@ export default function CashierPage() {
                           <div className="flex items-center gap-2 flex-shrink-0 ml-3">
                             {inCart && (
                               <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-[var(--primary-50)] text-[var(--primary-700)]">
-                                ×{inCart.qty}
+                                x{inCart.qty}
                               </span>
                             )}
                             <div className="text-right">
@@ -896,14 +1148,31 @@ export default function CashierPage() {
               <h3 className="text-sm font-bold text-[var(--text-primary)]">Current Order</h3>
             </div>
             <div className="flex items-center gap-2">
+              {cartLockedByApproval && (
+                <span className="rounded-full bg-[var(--success-50)] px-2 py-1 text-[9px] font-bold uppercase tracking-wider text-[var(--success-700)] ring-1 ring-inset ring-[var(--success-200)]">
+                  Manager discount approved
+                </span>
+              )}
               <span className="text-[10px] font-bold text-[var(--text-tertiary)] uppercase tabular-nums">
-                {items.length} item{items.length !== 1 ? "s" : ""} · {totalQty} unit{totalQty !== 1 ? "s" : ""}
+                {items.length} item{items.length !== 1 ? "s" : ""} - {totalQty} unit{totalQty !== 1 ? "s" : ""}
               </span>
+              {cartLockedByApproval && (
+                <button
+                  type="button"
+                  className="text-[10px] font-bold text-[var(--warning-700)] hover:text-[var(--warning-800)] uppercase tracking-wider"
+                  onClick={cancelDiscountApproval}
+                >
+                  Cancel Approval
+                </button>
+              )}
               {items.length > 0 && (
                 <button
                   type="button"
-                  className="text-[10px] font-bold text-[var(--danger-600)] hover:text-[var(--danger-700)] uppercase tracking-wider"
-                  onClick={() => { if (window.confirm("Clear entire cart?")) setItems([]); }}
+                  disabled={cartLockedByApproval}
+                  className="text-[10px] font-bold text-[var(--danger-600)] hover:text-[var(--danger-700)] uppercase tracking-wider disabled:cursor-not-allowed disabled:opacity-40"
+                  onClick={() => {
+                    if (window.confirm("Clear entire cart?")) setItems([]);
+                  }}
                 >
                   Clear All
                 </button>
@@ -936,23 +1205,28 @@ export default function CashierPage() {
                 const lineTotal = Number(item.qty) * Number(item.unit_price);
                 const available = getAvailableQuantity(item.product_id);
                 const qtyNum = Number(item.qty);
+                const requiresSerialNumber = product?.requires_serial_number === true;
 
                 return (
                   <div
                     key={`${item.product_id}-${index}`}
                     className={clsx(
-                      "flex items-center justify-between p-3 rounded-xl border bg-[var(--surface-card)]",
+                      "p-3 rounded-xl border bg-[var(--surface-card)]",
                       qtyNum > available ? "border-[var(--danger-200)]" : "border-[var(--border-subtle)]"
                     )}
                   >
+                    <div className="flex items-center justify-between">
                     <div className="flex-1 min-w-0">
                       <p className="font-semibold text-sm text-[var(--text-primary)] truncate">
                         {product?.name || "Unknown Product"}
                       </p>
                       <p className="text-[10px] font-mono text-[var(--text-tertiary)]">
-                        {product?.sku || "---"} · {formatCurrency(item.unit_price)}/ea
+                        {product?.sku || "---"} - {formatCurrency(item.unit_price)}/ea
+                        {requiresSerialNumber && (
+                          <span className="ml-1 text-[var(--primary-700)]">- serialized</span>
+                        )}
                         {qtyNum > available && (
-                          <span className="ml-1 text-[var(--danger-600)]">· Only {available} available</span>
+                          <span className="ml-1 text-[var(--danger-600)]">- Only {available} available</span>
                         )}
                       </p>
                     </div>
@@ -963,7 +1237,8 @@ export default function CashierPage() {
                         <button
                           type="button"
                           onClick={() => adjustQty(index, -1)}
-                          className="w-7 h-7 flex items-center justify-center rounded-md hover:bg-white hover:shadow-sm transition-all text-[var(--text-secondary)]"
+                          disabled={cartLockedByApproval}
+                          className="w-7 h-7 flex items-center justify-center rounded-md hover:bg-white hover:shadow-sm transition-all text-[var(--text-secondary)] disabled:cursor-not-allowed disabled:opacity-40"
                         >
                           <Minus size={14} />
                         </button>
@@ -973,7 +1248,8 @@ export default function CashierPage() {
                         <button
                           type="button"
                           onClick={() => adjustQty(index, 1)}
-                          className="w-7 h-7 flex items-center justify-center rounded-md hover:bg-white hover:shadow-sm transition-all text-[var(--text-secondary)]"
+                          disabled={cartLockedByApproval}
+                          className="w-7 h-7 flex items-center justify-center rounded-md hover:bg-white hover:shadow-sm transition-all text-[var(--text-secondary)] disabled:cursor-not-allowed disabled:opacity-40"
                         >
                           <Plus size={14} />
                         </button>
@@ -986,13 +1262,33 @@ export default function CashierPage() {
 
                       {/* Remove */}
                       <button
-                        type="button"
-                        onClick={() => removeItem(index)}
-                        className="p-1.5 text-[var(--text-tertiary)] hover:text-[var(--danger-600)] hover:bg-[var(--danger-50)] rounded-lg transition-colors"
+                          type="button"
+                          onClick={() => removeItem(index)}
+                          disabled={cartLockedByApproval}
+                          className="p-1.5 text-[var(--text-tertiary)] hover:text-[var(--danger-600)] hover:bg-[var(--danger-50)] rounded-lg transition-colors disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         <Trash2 size={14} />
                       </button>
                     </div>
+                    </div>
+                    {requiresSerialNumber && (
+                      <div className="mt-3">
+                        <label className="mb-1 block text-[10px] font-bold uppercase tracking-wider text-[var(--text-tertiary)]">
+                          Serial numbers
+                        </label>
+                        <input
+                          type="text"
+                          value={(item.serial_numbers ?? []).join(", ")}
+                          onChange={(event) => updateSerialNumbers(index, event.target.value)}
+                          disabled={cartLockedByApproval}
+                          placeholder={`Enter ${Number.isFinite(qtyNum) ? qtyNum : 1} serial number${qtyNum === 1 ? "" : "s"}, separated by commas`}
+                          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-ground)] px-3 py-2 text-xs font-mono text-[var(--text-primary)] outline-none transition-colors focus:border-[var(--primary-500)] focus:ring-2 focus:ring-[var(--primary-100)]"
+                        />
+                        <p className="mt-1 text-[10px] text-[var(--text-tertiary)]">
+                          {(item.serial_numbers ?? []).length}/{Number.isFinite(qtyNum) ? qtyNum : 0} serials entered
+                        </p>
+                      </div>
+                    )}
                   </div>
                 );
               })
@@ -1070,7 +1366,7 @@ export default function CashierPage() {
                     {formatCurrency(grandTotal)}
                   </div>
                   <p className="text-xs font-semibold text-[var(--text-tertiary)] mt-1">
-                    Total Due
+                    Ready for cash payment
                   </p>
                 </div>
 
@@ -1079,11 +1375,11 @@ export default function CashierPage() {
                   <div className="grid grid-cols-3 gap-2">
                     <div className="rounded-lg bg-[var(--surface-ground)] p-2.5 text-center">
                       <p className="text-[9px] font-bold uppercase tracking-wider text-[var(--text-tertiary)]">Subtotal</p>
-                      <p className="font-mono text-sm font-bold text-[var(--text-primary)] tabular-nums">{formatCurrency(subtotal)}</p>
+                      <p className="font-mono text-sm font-bold text-[var(--text-primary)] tabular-nums">{formatCurrency(summarySubtotal)}</p>
                     </div>
                     <div className="rounded-lg bg-[var(--surface-ground)] p-2.5 text-center">
                       <p className="text-[9px] font-bold uppercase tracking-wider text-[var(--text-tertiary)]">Tax</p>
-                      <p className="font-mono text-sm font-bold text-[var(--text-primary)] tabular-nums">{formatCurrency(taxValue)}</p>
+                      <p className="font-mono text-sm font-bold text-[var(--text-primary)] tabular-nums">{formatCurrency(summaryTax)}</p>
                     </div>
                     <div className="rounded-lg bg-[var(--surface-ground)] p-2.5 text-center">
                       <p className="text-[9px] font-bold uppercase tracking-wider text-[var(--text-tertiary)]">Discount</p>
@@ -1091,7 +1387,7 @@ export default function CashierPage() {
                     </div>
                   </div>
 
-                  {/* Tax / Discount inputs */}
+                  {/* Tax is retained as-is; discounts are manager-approved only. */}
                   <div className="grid gap-2 grid-cols-2">
                     <Input
                       label="Tax (%)"
@@ -1099,15 +1395,40 @@ export default function CashierPage() {
                       value={taxAmount}
                       onChange={(e) => setTaxAmount(sanitizeNumericInput(e.target.value, { allowDecimal: true }))}
                       className="font-mono"
+                      disabled={cartLockedByApproval}
                     />
-                    <Input
-                      label="Discount ($)"
-                      placeholder="0.00"
-                      value={discountAmount}
-                      onChange={(e) => setDiscountAmount(sanitizeNumericInput(e.target.value, { allowDecimal: true }))}
-                      className="font-mono"
-                    />
+                    {discountApproval ? (
+                      <div className="rounded-xl border border-[var(--success-200)] bg-[var(--success-50)] px-3 py-2">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-[var(--success-700)]">Manager discount</p>
+                        <p className="font-mono text-base font-bold text-[var(--success-800)]">{formatCurrency(discountValue)}</p>
+                        <button
+                          type="button"
+                          className="mt-1 text-[10px] font-bold uppercase tracking-wider text-[var(--warning-700)] hover:text-[var(--warning-800)]"
+                          onClick={cancelDiscountApproval}
+                        >
+                          Cancel approval
+                        </button>
+                      </div>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        className="h-full min-h-16 border border-dashed border-[var(--primary-300)] bg-[var(--primary-50)] text-[var(--primary-700)] hover:bg-[var(--primary-100)]"
+                        disabled={items.length === 0 || connectionStatus !== "online" || loading}
+                        onClick={() => setDiscountModalOpen(true)}
+                      >
+                        Request manager discount
+                      </Button>
+                    )}
                   </div>
+
+                  {discountApproval && (
+                    <div className="rounded-xl border border-[var(--success-200)] bg-[var(--success-50)] px-3 py-2.5 text-xs text-[var(--success-800)]">
+                      <p className="font-semibold">Approved by {discountApproval.approved_by_email}</p>
+                      <p className="mt-0.5">Reason: {discountApproval.reason}</p>
+                      <p className="mt-0.5">This exact cart is locked until {new Date(discountApproval.expires_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.</p>
+                    </div>
+                  )}
 
                   {/* Currency indicator */}
                   <div className="flex items-center gap-2 px-3 py-2 rounded-xl border border-[var(--primary-200)] bg-[var(--primary-50)]">
@@ -1145,11 +1466,20 @@ export default function CashierPage() {
                     )}
                   </div>
 
+                  {connectionStatus !== "online" && (
+                    <div className="flex items-start gap-2 rounded-xl border border-[var(--danger-200)] bg-[var(--danger-50)] px-3 py-2.5 text-xs text-[var(--danger-700)]">
+                      <WifiOff size={15} className="mt-0.5 flex-shrink-0" />
+                      <span>
+                        Connection unavailable. Sales are paused and will not be saved on this device. Reconnect before completing this sale.
+                      </span>
+                    </div>
+                  )}
+
                   {/* Complete Sale Button */}
                   <Button
                     type="submit"
                     variant="success"
-                    disabled={loading || items.length === 0}
+                    disabled={loading || terminalLocked || items.length === 0 || connectionStatus !== "online"}
                     loading={loading}
                     className="w-full h-14 text-lg rounded-xl"
                     icon={<CheckCircle2 size={22} />}
@@ -1166,12 +1496,90 @@ export default function CashierPage() {
         </div>
       </div>
 
+      <Modal
+        open={discountModalOpen}
+        onClose={closeDiscountModal}
+        title="Manager discount approval"
+        subtitle="The manager enters their limited-scope approval PIN. This approval is for this exact cart only."
+        size="sm"
+        footer={
+          <div className="flex w-full gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              className="flex-1"
+              onClick={closeDiscountModal}
+              disabled={approvingDiscount}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="success"
+              className="flex-1"
+              onClick={() => void requestManagerDiscount()}
+              loading={approvingDiscount}
+              disabled={approvingDiscount}
+            >
+              Approve Discount
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-4">
+          <div className="rounded-xl border border-[var(--primary-200)] bg-[var(--primary-50)] p-3 text-xs text-[var(--primary-800)]">
+            <p className="font-semibold">Current cart: {formatCurrency(subtotal)} merchandise + {formatCurrency(taxValue)} tax</p>
+            <p className="mt-1">The server will recalculate prices and bind the approval to this cart, cashier, and a short expiry.</p>
+          </div>
+          <Input
+            label="Discount amount ($)"
+            placeholder="0.00"
+            value={requestedDiscount}
+            inputMode="decimal"
+            onChange={(event) => setRequestedDiscount(sanitizeNumericInput(event.target.value, { allowDecimal: true }))}
+            className="font-mono"
+            autoFocus
+          />
+          <Input
+            label="Reason"
+            placeholder="e.g. display item has a scratch"
+            value={discountReason}
+            onChange={(event) => setDiscountReason(event.target.value)}
+            helperText="Required for the audit trail."
+          />
+          <div className="border-t border-[var(--border-subtle)] pt-4">
+            <p className="mb-3 text-xs font-bold uppercase tracking-wider text-[var(--text-tertiary)]">Manager enters these details</p>
+            <div className="space-y-3">
+              <Input
+                label="Manager email"
+                type="email"
+                placeholder="manager@company.com"
+                value={managerEmail}
+                onChange={(event) => setManagerEmail(event.target.value)}
+                autoComplete="off"
+              />
+              <Input
+                label="Manager approval PIN"
+                type="password"
+                placeholder="4 to 6 digits"
+                value={managerPin}
+                maxLength={6}
+                inputMode="numeric"
+                onChange={(event) => setManagerPin(sanitizeNumericInput(event.target.value, { allowDecimal: false }))}
+                autoComplete="off"
+                helperText="Limited to discount approval and never stored on this terminal."
+              />
+            </div>
+          </div>
+        </div>
+      </Modal>
+
       {/* ── Receipt Modal ── */}
       <Modal
         open={receiptModalOpen}
         onClose={() => setReceiptModalOpen(false)}
-        title={receiptMode === "server" ? "Sale Complete" : "Sale Queued"}
-        subtitle={receiptMode === "server" ? "Server receipt is ready" : "Waiting for server sync before printing"}
+        title="Sale Complete"
+        subtitle="Server receipt is ready"
         size="sm"
         footer={
           <div className="flex gap-2 w-full">
@@ -1187,12 +1595,12 @@ export default function CashierPage() {
               className="flex-1"
               icon={<Printer size={14} />}
               loading={printing}
-              disabled={receiptMode !== "server" || printing}
+              disabled={printing}
               onClick={() => {
                 void printReceipt();
               }}
             >
-              {receiptMode === "server" ? "Print Receipt" : "Sync Required"}
+              Print Receipt
             </Button>
           </div>
         }
@@ -1204,18 +1612,9 @@ export default function CashierPage() {
           <div>
             <p className="text-3xl font-black font-mono text-[var(--text-primary)] tabular-nums">{formatCurrency(lastSaleTotal)}</p>
             <p className="text-sm text-[var(--text-secondary)] mt-1">
-              {receiptMode === "server"
-                ? `${lastSaleItems} item${lastSaleItems !== 1 ? "s" : ""} sold`
-                : `${lastSaleItems} item${lastSaleItems !== 1 ? "s" : ""} queued for sync`}
+              {lastSaleItems} item{lastSaleItems !== 1 ? "s" : ""} sold
             </p>
           </div>
-          {receiptMode === "queued" && (
-            <div className="rounded-xl border border-[var(--warning-200)] bg-[var(--warning-50)] p-3">
-              <p className="text-xs font-semibold text-[var(--warning-700)]">
-                This is not a server receipt yet. Do not print until the sale syncs successfully.
-              </p>
-            </div>
-          )}
           {lastSaleChange > 0 && (
             <div className="rounded-xl bg-[var(--success-50)] border border-[var(--success-200)] p-3">
               <p className="text-[10px] font-bold uppercase tracking-wider text-[var(--success-700)]">Change Due</p>
@@ -1226,7 +1625,7 @@ export default function CashierPage() {
             <div className="flex items-center justify-center gap-1.5 text-xs text-[var(--text-tertiary)]">
               <Receipt size={12} />
               <span className="font-mono">
-                #{receiptMode === "server" && receiptNo ? receiptNo : `LOCAL-${receiptId.slice(0, 8).toUpperCase()}`}
+                #{receiptNo || `SERVER-${receiptId.slice(0, 8).toUpperCase()}`}
               </span>
             </div>
           )}

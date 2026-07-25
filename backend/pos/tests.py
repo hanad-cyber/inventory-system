@@ -1,13 +1,16 @@
 from decimal import Decimal
 
+from django.conf import settings
+from django.contrib.auth.hashers import make_password
 from rest_framework import exceptions, status
 from rest_framework.test import APITestCase
 
 from accounts.models import User, UserRole
+from accounts.pos_sessions import create_pos_session
 from catalog.models import Product
 from inventory.models import InventoryBalance
 from pos.models import PaymentMethod, Sale
-from pos.services import close_shift, create_return, create_sale, open_shift
+from pos.services import close_shift, create_discount_approval, create_return, create_sale, open_shift
 
 
 class PosTests(APITestCase):
@@ -17,6 +20,14 @@ class PosTests(APITestCase):
             username="cashier2",
             password="StrongPass123!",
             role=UserRole.CASHIER,
+            cashier_pin_hash=make_password("1234"),
+        )
+        self.manager = User.objects.create_user(
+            email="manager2@example.com",
+            username="manager2",
+            password="ManagerPass123!",
+            role=UserRole.MANAGER,
+            approval_pin_hash=make_password("5678"),
         )
         self.product = Product.objects.create(
             sku="SKU-POS",
@@ -28,6 +39,7 @@ class PosTests(APITestCase):
         balance.quantity_on_hand = Decimal("50")
         balance.save()
         self.client.force_authenticate(self.cashier)
+        self.client.cookies[settings.POS_SESSION_COOKIE] = create_pos_session(self.cashier)
         open_shift(cashier=self.cashier, opening_float=Decimal("100"))
 
     def test_paid_sale_decrements_stock(self):
@@ -46,6 +58,26 @@ class PosTests(APITestCase):
 
         balance = InventoryBalance.objects.get(product=self.product)
         self.assertEqual(balance.quantity_on_hand, Decimal("48"))
+
+    def test_unverified_card_and_mobile_money_payments_are_rejected_without_stock_movement(self):
+        for method in (PaymentMethod.CARD, PaymentMethod.MOBILE_MONEY):
+            with self.subTest(method=method):
+                response = self.client.post(
+                    "/api/v1/pos/sales",
+                    {
+                        "items": [{"product_id": str(self.product.id), "qty": "1", "unit_price": "20"}],
+                        "payments": [{"method": method, "amount": "20", "provider_ref": "forged-reference"}],
+                        "tax": "0",
+                    },
+                    format="json",
+                )
+
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(Sale.objects.count(), 0)
+                self.assertEqual(
+                    InventoryBalance.objects.get(product=self.product).quantity_on_hand,
+                    Decimal("50"),
+                )
 
     def test_duplicate_idempotency_key_rejected(self):
         payload = {
@@ -112,17 +144,14 @@ class PosTests(APITestCase):
         balance = InventoryBalance.objects.get(product=self.product)
         self.assertEqual(balance.quantity_on_hand, Decimal("50"))
 
-    def test_shift_close_uses_cash_only_and_refunds(self):
+    def test_shift_close_uses_cash_and_refunds(self):
         from pos.models import CashierShift
         CashierShift.objects.filter(cashier=self.cashier).delete()
         shift = open_shift(cashier=self.cashier, opening_float=Decimal("100"))
         sale = create_sale(
             cashier=self.cashier,
-            items_data=[{"product_id": self.product.id, "qty": Decimal("5"), "unit_price": Decimal("20")}],
-            payments_data=[
-                {"method": PaymentMethod.CASH, "amount": Decimal("40")},
-                {"method": PaymentMethod.CARD, "amount": Decimal("60")},
-            ],
+            items_data=[{"product_id": self.product.id, "qty": Decimal("2"), "unit_price": Decimal("20")}],
+            payments_data=[{"method": PaymentMethod.CASH, "amount": Decimal("40")}],
         )
 
         create_return(
@@ -162,11 +191,18 @@ class PosTests(APITestCase):
             )
 
     def test_return_refund_is_prorated_for_discounted_sale(self):
+        approval = create_discount_approval(
+            cashier=self.cashier,
+            approved_by=self.manager,
+            items_data=[{"product_id": self.product.id, "qty": Decimal("2"), "unit_price": Decimal("20")}],
+            discount=Decimal("10"),
+            reason="Damaged display item",
+        )
         sale = create_sale(
             cashier=self.cashier,
             items_data=[{"product_id": self.product.id, "qty": Decimal("2"), "unit_price": Decimal("20")}],
             payments_data=[{"method": PaymentMethod.CASH, "amount": Decimal("30")}],
-            discount=Decimal("10"),
+            discount_approval_id=approval.id,
         )
         sale_item = sale.items.first()
 
@@ -189,3 +225,106 @@ class PosTests(APITestCase):
                 items_data=[{"product_id": self.product.id, "qty": Decimal("1"), "unit_price": Decimal("20")}],
                 payments_data=[{"method": PaymentMethod.CASH, "amount": Decimal("20")}],
             )
+
+    def test_direct_discount_is_rejected_without_stock_movement(self):
+        with self.assertRaises(exceptions.ValidationError):
+            create_sale(
+                cashier=self.cashier,
+                items_data=[{"product_id": self.product.id, "qty": Decimal("1"), "unit_price": Decimal("20")}],
+                payments_data=[{"method": PaymentMethod.CASH, "amount": Decimal("10")}],
+                discount=Decimal("10"),
+            )
+
+        self.assertEqual(Sale.objects.count(), 0)
+        self.assertEqual(InventoryBalance.objects.get(product=self.product).quantity_on_hand, Decimal("50"))
+
+    def test_item_price_override_is_rejected_for_cashier(self):
+        with self.assertRaises(exceptions.ValidationError):
+            create_sale(
+                cashier=self.cashier,
+                items_data=[{"product_id": self.product.id, "qty": Decimal("1"), "unit_price": Decimal("1")}],
+                payments_data=[{"method": PaymentMethod.CASH, "amount": Decimal("1")}],
+            )
+
+        self.assertEqual(Sale.objects.count(), 0)
+        self.assertEqual(InventoryBalance.objects.get(product=self.product).quantity_on_hand, Decimal("50"))
+
+    def test_manager_approval_is_bound_to_cart_and_single_use(self):
+        approval = create_discount_approval(
+            cashier=self.cashier,
+            approved_by=self.manager,
+            items_data=[{"product_id": self.product.id, "qty": Decimal("2"), "unit_price": Decimal("20")}],
+            discount=Decimal("5"),
+            reason="Customer loyalty offer",
+        )
+
+        with self.assertRaises(exceptions.ValidationError):
+            create_sale(
+                cashier=self.cashier,
+                items_data=[{"product_id": self.product.id, "qty": Decimal("1"), "unit_price": Decimal("20")}],
+                payments_data=[{"method": PaymentMethod.CASH, "amount": Decimal("15")}],
+                discount_approval_id=approval.id,
+            )
+
+        sale = create_sale(
+            cashier=self.cashier,
+            items_data=[{"product_id": self.product.id, "qty": Decimal("2"), "unit_price": Decimal("20")}],
+            payments_data=[{"method": PaymentMethod.CASH, "amount": Decimal("35")}],
+            discount_approval_id=approval.id,
+        )
+        approval.refresh_from_db()
+        self.assertEqual(sale.discount, Decimal("5.00"))
+        self.assertEqual(sale.total, Decimal("35.00"))
+        self.assertEqual(approval.sale_id, sale.id)
+        self.assertIsNotNone(approval.consumed_at)
+
+        with self.assertRaises(exceptions.ValidationError):
+            create_sale(
+                cashier=self.cashier,
+                items_data=[{"product_id": self.product.id, "qty": Decimal("2"), "unit_price": Decimal("20")}],
+                payments_data=[{"method": PaymentMethod.CASH, "amount": Decimal("35")}],
+                discount_approval_id=approval.id,
+            )
+
+    def test_discount_approval_api_requires_manager_approval_pin_and_uses_one_time_id(self):
+        approval_response = self.client.post(
+            "/api/v1/pos/discount-approvals",
+            {
+                "items": [{"product_id": str(self.product.id), "qty": "1", "unit_price": "20"}],
+                "tax": "0",
+                "discount": "5",
+                "reason": "Display item",
+                "manager_email": self.manager.email,
+                "manager_pin": "5678",
+            },
+            format="json",
+        )
+        self.assertEqual(approval_response.status_code, status.HTTP_201_CREATED)
+        self.assertNotIn("manager_pin", approval_response.data)
+
+        sale_response = self.client.post(
+            "/api/v1/pos/sales",
+            {
+                "items": [{"product_id": str(self.product.id), "qty": "1", "unit_price": "20"}],
+                "payments": [{"method": "cash", "amount": "15", "provider_ref": ""}],
+                "tax": "0",
+                "discount_approval_id": approval_response.data["id"],
+            },
+            format="json",
+        )
+        self.assertEqual(sale_response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(sale_response.data["discount"], "5.00")
+
+    def test_pos_sale_endpoint_requires_terminal_session(self):
+        del self.client.cookies[settings.POS_SESSION_COOKIE]
+        response = self.client.post(
+            "/api/v1/pos/sales",
+            {
+                "items": [{"product_id": str(self.product.id), "qty": "1", "unit_price": "20"}],
+                "payments": [{"method": "cash", "amount": "20", "provider_ref": ""}],
+                "tax": "0",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(Sale.objects.count(), 0)

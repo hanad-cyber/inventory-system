@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import {
   Card,
@@ -217,16 +217,16 @@ export default function DashboardPage() {
           </>
         ) : (
           <>
-            <Link href="/products" className="block transition-transform hover:scale-[1.02]">
+            <Link href="/products" className="block">
               <StatCard
                 label="Total Products"
                 value={summary.total_products ?? 0}
                 icon={<Boxes size={20} />}
                 variant="default"
-                trend="View catalog →"
+                trend="Open catalog"
               />
             </Link>
-            <Link href="/inventory/adjustments" className="block transition-transform hover:scale-[1.02]">
+            <Link href="/inventory/adjustments" className="block">
               <StatCard
                 label="Low Stock Alerts"
                 value={summary.low_stock_count ?? 0}
@@ -238,22 +238,22 @@ export default function DashboardPage() {
                 }
               />
             </Link>
-            <Link href="/reports" className="block transition-transform hover:scale-[1.02]">
+            <Link href="/reports" className="block">
               <StatCard
                 label="Revenue"
                 value={formatCurrency(summary.total_revenue ?? summary.total_revenue_30d)}
                 icon={<TrendingUp size={20} />}
                 variant="success"
-                trend="Selected range →"
+                trend="Selected range"
               />
             </Link>
-            <Link href="/analytics" className="block transition-transform hover:scale-[1.02]">
+            <Link href="/analytics" className="block">
               <StatCard
-                label="AI Signals"
+                label="Inventory Signals"
                 value={aiSignalCount}
                 icon={<PackageSearch size={20} />}
                 variant={aiSignalCount > 0 ? "primary" : "default"}
-                trend="View analytics →"
+                trend="Open analytics"
               />
             </Link>
           </>
@@ -271,13 +271,13 @@ export default function DashboardPage() {
             </>
           ) : (
             <>
-              <Link href="/analytics" className="block transition-transform hover:scale-[1.02]">
+              <Link href="/analytics" className="block">
                 <StatCard
                   label="Today's Shifts"
                   value={shiftData.summary.total_shifts}
                   icon={<Store size={20} />}
                   variant="default"
-                  trend={`${shiftData.summary.open_shifts} still open →`}
+                  trend={`${shiftData.summary.open_shifts} still open`}
                   trendDirection="neutral"
                 />
               </Link>
@@ -288,7 +288,7 @@ export default function DashboardPage() {
                 )}
                 icon={<BarChart3 size={20} />}
                 variant="default"
-                trend="Cashier expected →"
+                trend="Expected cash drawer"
                 trendDirection="neutral"
               />
               <StatCard
@@ -296,7 +296,7 @@ export default function DashboardPage() {
                 value={formatCurrency(shiftData.summary.total_variance)}
                 icon={<Clock size={20} />}
                 variant={Number(shiftData.summary.total_variance) === 0 ? "success" : "warning"}
-                trend={Number(shiftData.summary.total_variance) === 0 ? "Balanced →" : "Discrepancy detected →"}
+                trend={Number(shiftData.summary.total_variance) === 0 ? "Balanced" : "Discrepancy detected"}
                 trendDirection={Number(shiftData.summary.total_variance) === 0 ? "up" : "down"}
               />
             </>
@@ -609,7 +609,7 @@ export default function DashboardPage() {
               href="/inventory/adjustments"
               className="mt-3 text-xs font-bold text-[var(--primary-600)] hover:text-[var(--primary-700)] transition-colors"
             >
-              View all low stock →
+              View all low stock
             </Link>
           )}
         </Card>
@@ -669,7 +669,7 @@ export default function DashboardPage() {
               href="/products"
               className="mt-3 text-xs font-bold text-[var(--primary-600)] hover:text-[var(--primary-700)] transition-colors"
             >
-              View all dead stock →
+              View all dead stock
             </Link>
           )}
         </Card>

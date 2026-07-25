@@ -35,6 +35,14 @@ class Sale(models.Model):
     subtotal = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     tax = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     discount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    discount_reason = models.CharField(max_length=255, blank=True)
+    discount_approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="approved_sale_discounts",
+        blank=True,
+        null=True,
+    )
     total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     paid_total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     idempotency_key = models.CharField(max_length=128, blank=True, null=True, unique=True)
@@ -55,6 +63,54 @@ class Sale(models.Model):
             models.CheckConstraint(condition=Q(discount__gte=0), name="sale_discount_non_negative"),
             models.CheckConstraint(condition=Q(total__gte=0), name="sale_total_non_negative"),
             models.CheckConstraint(condition=Q(paid_total__gte=0), name="sale_paid_total_non_negative"),
+        ]
+
+
+class DiscountApproval(models.Model):
+    """A one-time manager approval for a specific cashier cart.
+
+    The approval is deliberately bound to the cashier, catalog prices, quantities,
+    tax amount, and a short expiry.  A copied approval ID therefore cannot be used
+    for a different sale or replayed after it is consumed.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    cashier = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="discount_approvals_requested",
+    )
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="discount_approvals_granted",
+    )
+    cart_fingerprint = models.CharField(max_length=64)
+    approved_subtotal = models.DecimalField(max_digits=12, decimal_places=2)
+    tax_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    discount_amount = models.DecimalField(max_digits=12, decimal_places=2)
+    reason = models.CharField(max_length=255)
+    expires_at = models.DateTimeField()
+    consumed_at = models.DateTimeField(blank=True, null=True)
+    sale = models.OneToOneField(
+        "Sale",
+        on_delete=models.PROTECT,
+        related_name="discount_approval",
+        blank=True,
+        null=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["cashier", "expires_at"], name="pos_discapp_cashier_exp_idx"),
+            models.Index(fields=["approved_by", "created_at"], name="pos_discapp_mgr_created_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=Q(approved_subtotal__gt=0), name="discountapproval_subtotal_positive"),
+            models.CheckConstraint(condition=Q(tax_amount__gte=0), name="discountapproval_tax_non_negative"),
+            models.CheckConstraint(condition=Q(discount_amount__gt=0), name="discountapproval_amount_positive"),
         ]
 
 

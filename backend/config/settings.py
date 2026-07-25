@@ -34,6 +34,15 @@ CSRF_TRUSTED_ORIGINS = _split_csv_env(
 )
 CORS_ALLOW_CREDENTIALS = True
 
+
+def _looks_like_weak_secret(value: str) -> bool:
+    return (
+        value in {"change-me", "changeme"}
+        or value.startswith("dev-secret-key")
+        or len(value) < 50
+        or len(set(value)) < 5
+    )
+
 INSTALLED_APPS = [
     "django.contrib.admin",
     "django.contrib.auth",
@@ -53,6 +62,7 @@ INSTALLED_APPS = [
     "ai_assistant",
     "analytics_app",
     "reports",
+    "backups",
 ]
 
 MIDDLEWARE = [
@@ -109,8 +119,10 @@ DATABASES = {
 }
 
 if not DEBUG:
-    if SECRET_KEY.startswith("dev-secret-key"):
-        raise ImproperlyConfigured("DJANGO_SECRET_KEY must be configured for production.")
+    if _looks_like_weak_secret(SECRET_KEY):
+        raise ImproperlyConfigured("DJANGO_SECRET_KEY must be a long, random value for production.")
+    if _looks_like_weak_secret(JWT_SIGNING_KEY):
+        raise ImproperlyConfigured("JWT_SIGNING_KEY must be a long, random value for production.")
     if "*" in ALLOWED_HOSTS:
         raise ImproperlyConfigured("DJANGO_ALLOWED_HOSTS cannot contain '*' when DJANGO_DEBUG=false.")
     if DATABASES["default"]["ENGINE"] == "django.db.backends.sqlite3":
@@ -134,6 +146,11 @@ STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
+BACKUP_ROOT = Path(os.getenv("BACKUP_ROOT", BASE_DIR / "private_backups"))
+BACKUP_RETENTION_DAILY = int(os.getenv("BACKUP_RETENTION_DAILY", "7"))
+BACKUP_RETENTION_WEEKLY = int(os.getenv("BACKUP_RETENTION_WEEKLY", "4"))
+BACKUP_RETENTION_MONTHLY = int(os.getenv("BACKUP_RETENTION_MONTHLY", "12"))
+BACKUP_RESTORE_ENABLED = os.getenv("BACKUP_RESTORE_ENABLED", "false").lower() == "true"
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 AUTH_USER_MODEL = "accounts.User"
@@ -174,12 +191,35 @@ JWT_COOKIE_SAMESITE = "Lax"
 JWT_COOKIE_SECURE = not DEBUG
 JWT_COOKIE_HTTPONLY = True
 
+# A POS unlock is separate from normal JWT authentication. The browser keeps an
+# opaque HttpOnly token while the server enforces idle timeout, expiry, user
+# binding, and revocation from the PosSession record.
+POS_SESSION_COOKIE = "pos_session"
+POS_SESSION_COOKIE_PATH = "/api/v1/"
+POS_SESSION_IDLE_TIMEOUT_SECONDS = int(os.getenv("POS_SESSION_IDLE_TIMEOUT_SECONDS", "300"))
+POS_SESSION_MAX_AGE_SECONDS = int(os.getenv("POS_SESSION_MAX_AGE_SECONDS", "43200"))
+DISCOUNT_APPROVAL_TTL_SECONDS = int(os.getenv("DISCOUNT_APPROVAL_TTL_SECONDS", "120"))
+# PIN failures are stored on the User row, so these limits apply across every
+# worker and deployment replica. Keep the defaults deliberately conservative:
+# five failures lock that account's PIN factor for fifteen minutes.
+PIN_FAILURE_LIMIT = int(os.getenv("PIN_FAILURE_LIMIT", "5"))
+PIN_LOCKOUT_SECONDS = int(os.getenv("PIN_LOCKOUT_SECONDS", "900"))
+if POS_SESSION_IDLE_TIMEOUT_SECONDS <= 0 or POS_SESSION_MAX_AGE_SECONDS <= 0:
+    raise ImproperlyConfigured("POS session timeout settings must be positive.")
+if POS_SESSION_IDLE_TIMEOUT_SECONDS > POS_SESSION_MAX_AGE_SECONDS:
+    raise ImproperlyConfigured("POS session idle timeout cannot exceed its maximum age.")
+if DISCOUNT_APPROVAL_TTL_SECONDS <= 0:
+    raise ImproperlyConfigured("Discount approval TTL must be positive.")
+if PIN_FAILURE_LIMIT <= 0 or PIN_LOCKOUT_SECONDS <= 0:
+    raise ImproperlyConfigured("PIN lockout settings must be positive.")
+
 SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SECURE = not DEBUG
 SECURE_CONTENT_TYPE_NOSNIFF = True
 X_FRAME_OPTIONS = "DENY"
 SECURE_REFERRER_POLICY = "same-origin"
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+SECURE_SSL_REDIRECT = os.getenv("SECURE_SSL_REDIRECT", str(not DEBUG)).lower() == "true"
 SECURE_HSTS_SECONDS = 0 if DEBUG else int(os.getenv("SECURE_HSTS_SECONDS", "31536000"))
 SECURE_HSTS_INCLUDE_SUBDOMAINS = not DEBUG
 SECURE_HSTS_PRELOAD = not DEBUG
@@ -240,6 +280,11 @@ LOGGING = {
             "propagate": False,
         },
         "reports": {
+            "handlers": ["console"],
+            "level": LOG_LEVEL,
+            "propagate": False,
+        },
+        "backups": {
             "handlers": ["console"],
             "level": LOG_LEVEL,
             "propagate": False,

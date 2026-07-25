@@ -11,6 +11,7 @@ export type Product = {
   avg_cost?: string;
   reorder_level: string;
   is_active: boolean;
+  requires_serial_number: boolean;
   quantity_on_hand?: string;
 };
 
@@ -157,6 +158,7 @@ export type ProductOption = {
   selling_price: string;
   quantity_on_hand?: string;
   is_active?: boolean;
+  requires_serial_number?: boolean;
 };
 
 export type SaleStatus = "draft" | "pending_payment" | "paid" | "voided" | "refunded";

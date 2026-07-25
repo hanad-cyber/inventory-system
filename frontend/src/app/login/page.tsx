@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { Button, Input } from "@/components/ui";
 import { api } from "@/lib/api";
@@ -117,7 +117,7 @@ export default function LoginPage() {
             className="text-xs"
             style={{ color: "rgba(255,255,255,0.5)" }}
           >
-            Encrypted end-to-end · Session-based auth · Role-based permissions
+            Encrypted end-to-end - Session-based auth - Role-based permissions
           </span>
         </div>
       </div>

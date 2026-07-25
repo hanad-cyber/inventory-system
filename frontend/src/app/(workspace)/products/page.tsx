@@ -10,6 +10,7 @@ import {
   Modal,
   PaginationControls,
   SkeletonTable,
+  Switch,
   useToast,
 } from "@/components/ui";
 import { useWorkspaceAccess } from "@/components/workspace-shell";
@@ -42,6 +43,7 @@ export default function ProductsPage() {
     unit: "pcs",
     selling_price: "0",
     reorder_level: "0",
+    requires_serial_number: false,
   });
 
   // Delete Modal state
@@ -82,6 +84,7 @@ export default function ProductsPage() {
       unit: "pcs",
       selling_price: "0",
       reorder_level: "0",
+      requires_serial_number: false,
     });
     setModalOpen(true);
   };
@@ -95,6 +98,7 @@ export default function ProductsPage() {
       unit: p.unit || "pcs",
       selling_price: p.selling_price.toString(),
       reorder_level: p.reorder_level?.toString() || "0",
+      requires_serial_number: Boolean(p.requires_serial_number),
     });
     setModalOpen(true);
   };
@@ -414,6 +418,14 @@ export default function ProductsPage() {
             }
             required
           />
+          <div className="sm:col-span-2 rounded-[var(--radius-md)] border border-[var(--border-subtle)] p-4">
+            <Switch
+              checked={form.requires_serial_number}
+              onChange={(checked) => setForm({ ...form, requires_serial_number: checked })}
+              label="Requires serial numbers"
+              description="Require one serial number for each unit sold or returned."
+            />
+          </div>
         </form>
       </Modal>
 

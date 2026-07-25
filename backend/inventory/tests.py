@@ -64,6 +64,16 @@ class InventoryTransactionTests(APITestCase):
         with self.assertRaises(IntegrityError):
             InventoryBalance.objects.filter(product=self.product).update(quantity_on_hand=Decimal("-1"))
 
+    def test_list_clamps_invalid_page_size(self):
+        response = self.client.get("/api/v1/transactions?page_size=0")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["page_size"], 1)
+
+    def test_list_uses_default_page_size_for_non_numeric_value(self):
+        response = self.client.get("/api/v1/transactions?page_size=bad")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["page_size"], 50)
+
 
 class StockTakeAPITests(APITestCase):
     def setUp(self):

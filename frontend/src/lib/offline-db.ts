@@ -1,10 +1,10 @@
-/**
+﻿/**
  * Offline-First IndexedDB Layer (Dexie.js)
  *
  * Stores:
- * 1. `products`      – Local mirror of the product catalog for offline lookups.
- * 2. `pendingSales`  – Sales completed while offline, awaiting sync.
- * 3. `syncMeta`      – Metadata about last sync timestamps.
+ * 1. `products`      - Local mirror of the product catalog for offline lookups.
+ * 2. `pendingSales`  - Sales completed while offline, awaiting sync.
+ * 3. `syncMeta`      - Metadata about last sync timestamps.
  */
 
 import Dexie, { type EntityTable } from "dexie";
@@ -20,6 +20,7 @@ export type OfflineProduct = {
   selling_price: string;
   reorder_level: string;
   is_active: boolean;
+  requires_serial_number: boolean;
   quantity_on_hand: string;
   /** ISO timestamp of when this record was cached */
   cached_at: string;
@@ -29,6 +30,7 @@ export type PendingSaleItem = {
   product_id: string;
   qty: string;
   unit_price: string;
+  serial_numbers?: string[];
 };
 
 export type PendingSalePayment = {
@@ -105,6 +107,7 @@ export async function refreshProductCatalog(
     selling_price: string;
     reorder_level?: string;
     is_active?: boolean;
+    requires_serial_number?: boolean;
     quantity_on_hand?: string;
   }>,
 ): Promise<void> {
@@ -118,6 +121,7 @@ export async function refreshProductCatalog(
     selling_price: p.selling_price,
     reorder_level: p.reorder_level ?? "0",
     is_active: p.is_active !== false,
+    requires_serial_number: p.requires_serial_number === true,
     quantity_on_hand: p.quantity_on_hand ?? "0",
     cached_at: now,
   }));
@@ -186,6 +190,17 @@ export async function getPendingSaleCount(): Promise<number> {
   return db.pendingSales
     .where("status")
     .anyOf(["pending", "failed"])
+    .count();
+}
+
+/**
+ * Count every legacy sale record that has not been confirmed by the server.
+ * This is read-only and is used only to warn staff that records are frozen for
+ * manual reconciliation; it does not retry, delete, or alter any entry.
+ */
+export async function getFrozenLegacySaleCount(): Promise<number> {
+  return db.pendingSales
+    .filter((sale) => sale.status !== "synced")
     .count();
 }
 

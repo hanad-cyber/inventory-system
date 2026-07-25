@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { api } from "@/lib/api";
 import clsx from "clsx";
@@ -8,6 +8,7 @@ import {
   ClipboardCheck,
   ChevronRight,
   ClipboardList,
+  ArchiveRestore,
   FileCheck2,
   FileSearch,
   LayoutDashboard,
@@ -16,7 +17,7 @@ import {
   Moon,
   Package,
   ReceiptText,
-  Settings,
+  SlidersHorizontal,
   ShoppingCart,
   Sun,
   Truck,
@@ -26,7 +27,7 @@ import {
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Card } from "@/components/ui";
+import { Card, useToast } from "@/components/ui";
 import { GlobalDatePicker } from "@/components/global-date-picker";
 import { useTheme } from "@/contexts/theme-context";
 
@@ -115,7 +116,7 @@ const navGroups: NavGroup[] = [
       {
         href: "/inventory/adjustments",
         label: "Adjustments",
-        icon: <Settings size={20} strokeWidth={1.6} />,
+        icon: <SlidersHorizontal size={20} strokeWidth={1.6} />,
         permission: "manage_inventory",
       },
     ],
@@ -144,6 +145,12 @@ const navGroups: NavGroup[] = [
         href: "/settings/audit-trail",
         label: "Audit Trail",
         icon: <FileSearch size={20} strokeWidth={1.6} />,
+        permission: "manage_system",
+      },
+      {
+        href: "/settings/backup-restore",
+        label: "Backup & Restore",
+        icon: <ArchiveRestore size={20} strokeWidth={1.6} />,
         permission: "manage_system",
       },
     ],
@@ -176,6 +183,7 @@ function getPageTitle(pathname: string): string {
     "/cashier": "Cashier POS",
     "/settings/users": "User Management",
     "/settings/audit-trail": "Audit Trail",
+    "/settings/backup-restore": "Backup & Restore",
   };
 
   for (const [path, title] of Object.entries(map)) {
@@ -217,6 +225,21 @@ function getRoutePermission(pathname: string): string | undefined {
   return match?.permission;
 }
 
+function isConfirmedAuthenticationFailure(error: unknown): boolean {
+  const message = error instanceof Error ? error.message.trim().toLowerCase() : "";
+
+  // apiRequest currently surfaces a response body rather than its HTTP status.
+  // Keep this deliberately narrow: an unknown server or network failure must
+  // never be treated as proof that the HttpOnly terminal session is gone.
+  return (
+    message === "request failed (401)" ||
+    message.includes("authentication credentials were not provided") ||
+    message.includes("given token not valid") ||
+    message.includes("token is invalid or expired") ||
+    message.includes("user is inactive")
+  );
+}
+
 function LoadingState() {
   return (
     <div className="flex min-h-screen items-center justify-center bg-[radial-gradient(circle_at_top,_rgba(29,78,216,0.08),_transparent_45%),linear-gradient(180deg,_var(--surface-ground),_var(--gray-50))] px-4">
@@ -226,6 +249,30 @@ function LoadingState() {
         <p className="mt-2 text-sm text-[var(--text-secondary)]">
           Checking your session and loading your access permissions.
         </p>
+      </Card>
+    </div>
+  );
+}
+
+function SessionVerificationUnavailableState({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-[radial-gradient(circle_at_top,_rgba(29,78,216,0.08),_transparent_45%),linear-gradient(180deg,_var(--surface-ground),_var(--gray-50))] px-4">
+      <Card className="w-full max-w-md !p-8 text-center shadow-[var(--shadow-xl)]">
+        <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--warning-50)] text-xl font-bold text-[var(--warning-700)]">
+          !
+        </div>
+        <h2 className="text-xl font-bold text-[var(--text-primary)]">Session check unavailable</h2>
+        <p className="mt-2 text-sm leading-6 text-[var(--text-secondary)]">
+          The server did not confirm this session. This browser has not been signed out and has not been sent to the login screen.
+          Reconnect and retry before another person uses this terminal.
+        </p>
+        <button
+          type="button"
+          onClick={onRetry}
+          className="mt-6 inline-flex items-center justify-center rounded-[var(--radius-lg)] bg-[var(--primary-600)] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[var(--primary-700)]"
+        >
+          Retry session check
+        </button>
       </Card>
     </div>
   );
@@ -279,6 +326,7 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const { theme, toggleTheme } = useTheme();
+  const { addToast } = useToast();
   const [userId, setUserId] = useState("");
   const [userEmail, setUserEmail] = useState("");
   const [userRole, setUserRole] = useState("");
@@ -286,41 +334,66 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [authReady, setAuthReady] = useState(false);
+  const [sessionVerificationUnavailable, setSessionVerificationUnavailable] = useState(false);
+  const [sessionCheckAttempt, setSessionCheckAttempt] = useState(0);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
+
     async function loadMe() {
+      setAuthReady(false);
+      setSessionVerificationUnavailable(false);
       try {
         const me = await api.me();
+        if (cancelled) {
+          return;
+        }
         setUserId(me.id);
         setUserEmail(me.email);
         setUserRole(me.role);
         setUserPermissions(me.permissions ?? []);
         setAuthReady(true);
-      } catch {
-        router.push("/login");
+      } catch (error) {
+        if (cancelled) {
+          return;
+        }
+        if (isConfirmedAuthenticationFailure(error)) {
+          router.replace("/login");
+          return;
+        }
+        setSessionVerificationUnavailable(true);
       }
     }
 
     void loadMe();
-  }, [router]);
+    return () => {
+      cancelled = true;
+    };
+  }, [router, sessionCheckAttempt]);
 
   useEffect(() => {
     setSidebarOpen(false);
   }, [pathname]);
 
   async function handleLogout() {
+    if (loggingOut) {
+      return;
+    }
+
+    setLoggingOut(true);
     try {
       await api.logout();
-    } catch {
-      // Server may already have expired the session — that's fine
+      router.replace("/login");
+    } catch (error) {
+      const detail = error instanceof Error && error.message ? ` ${error.message}` : "";
+      addToast(
+        "error",
+        `Logout failed. Your session is still active, so this terminal remains signed in. Check the connection and try again.${detail}`,
+        8_000,
+      );
     } finally {
-      // Clear auth cookies client-side as a safety net
-      if (typeof document !== "undefined") {
-        for (const name of ["access_token", "refresh_token", "csrftoken"]) {
-          document.cookie = `${name}=; Path=/; Max-Age=0; SameSite=Lax`;
-        }
-      }
-      router.push("/login");
+      setLoggingOut(false);
     }
   }
 
@@ -362,6 +435,10 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
     : [{ label: "Access restricted" }];
 
   const initials = useMemo(() => getInitials(userEmail), [userEmail]);
+
+  if (sessionVerificationUnavailable) {
+    return <SessionVerificationUnavailableState onRetry={() => setSessionCheckAttempt((attempt) => attempt + 1)} />;
+  }
 
   if (!authReady) {
     return <LoadingState />;
@@ -549,7 +626,8 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
                 <button
                   type="button"
                   onClick={handleLogout}
-                  className="flex-shrink-0 rounded-[var(--radius-md)] p-1.5 transition-colors"
+                  disabled={loggingOut}
+                  className="flex-shrink-0 rounded-[var(--radius-md)] p-1.5 transition-colors disabled:cursor-wait disabled:opacity-60"
                   style={{ color: "var(--text-tertiary)" }}
                   onMouseEnter={(event) => {
                     event.currentTarget.style.background = "var(--danger-50)";
@@ -559,8 +637,8 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
                     event.currentTarget.style.background = "transparent";
                     event.currentTarget.style.color = "var(--text-tertiary)";
                   }}
-                  aria-label="Log out"
-                  title="Log out"
+                  aria-label={loggingOut ? "Logging out" : "Log out"}
+                  title={loggingOut ? "Logging out" : "Log out"}
                 >
                   <LogOut size={16} />
                 </button>

@@ -13,6 +13,7 @@ urlpatterns = [
     path("api/v1/", include("analytics_app.urls")),
     path("api/v1/", include("reports.urls")),
     path("api/v1/", include("ai_assistant.urls")),
+    path("api/v1/", include("backups.urls")),
 ]
 
 if settings.DEBUG:

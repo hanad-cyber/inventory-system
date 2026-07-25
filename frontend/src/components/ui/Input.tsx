@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import clsx from "clsx";
 import { forwardRef, type InputHTMLAttributes, type ReactNode } from "react";
@@ -8,7 +8,7 @@ interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
   label?: string;
   /** Helper text displayed below the input */
   helperText?: string;
-  /** Error message — overrides helperText and applies error styling */
+  /** Error message  -  overrides helperText and applies error styling */
   error?: string;
   /** Icon displayed inside the input on the left side */
   leadingIcon?: ReactNode;

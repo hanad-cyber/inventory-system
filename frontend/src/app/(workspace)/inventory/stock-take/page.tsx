@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { Button, Card, Column, DataTable, Input, Modal, SkeletonTable, StatCard, useToast } from "@/components/ui";
 import { useWorkspaceAccess } from "@/components/workspace-shell";
@@ -52,7 +52,7 @@ function formatQty(value: string | number | null | undefined): string {
 }
 
 function formatDateTime(value?: string | null): string {
-  if (!value) return "—";
+  if (!value) return " - ";
   return new Date(value).toLocaleString(undefined, {
     year: "numeric",
     month: "short",
@@ -378,7 +378,7 @@ export default function StockTakePage() {
       const session = await api.completeStockTakeSession(selectedSessionId);
       setActiveSession(session);
       await loadSessions(true);
-      addToast("success", "Stock take completed — inventory adjusted");
+      addToast("success", "Stock take completed  -  inventory adjusted");
     } catch (err) {
       addToast("error", getErrorMessage(err));
     } finally {
@@ -472,8 +472,8 @@ export default function StockTakePage() {
       sortable: true,
       render: (line) => (
         <div>
-          <p className="font-semibold text-sm text-[var(--text-primary)]">{line.product_name ?? "—"}</p>
-          <p className="text-[10px] font-mono text-[var(--text-tertiary)] uppercase tracking-wider">{line.product_sku ?? "—"}</p>
+          <p className="font-semibold text-sm text-[var(--text-primary)]">{line.product_name ?? " - "}</p>
+          <p className="text-[10px] font-mono text-[var(--text-tertiary)] uppercase tracking-wider">{line.product_sku ?? " - "}</p>
         </div>
       ),
     },
@@ -510,7 +510,7 @@ export default function StockTakePage() {
       align: "right",
       sortable: false,
       render: (line) => {
-        if (line.counted_qty == null) return <span className="text-xs text-[var(--text-tertiary)]">—</span>;
+        if (line.counted_qty == null) return <span className="text-xs text-[var(--text-tertiary)]"> - </span>;
         const variance = Number(line.variance_qty ?? 0);
         return (
           <span
@@ -590,7 +590,7 @@ export default function StockTakePage() {
         />
       </div>
       <div className="rounded-xl border border-[var(--warning-200)] bg-[var(--warning-50)] px-4 py-3 text-sm text-[var(--warning-800)]">
-        <span className="font-bold">Stock take guide:</span> pause sales if possible → start session → count real shelf stock → review variance → complete. Completing posts inventory adjustments, so only finish after checking the counts.
+        <span className="font-bold">Stock take guide:</span> pause sales if possible, start a session, count real shelf stock, review variance, then complete. Completing posts inventory adjustments, so only finish after checking the counts.
       </div>
 
       <div className="grid gap-6 xl:grid-cols-12">
@@ -614,8 +614,8 @@ export default function StockTakePage() {
               {activeSession ? (
                 <p className="mt-1 text-xs text-[var(--text-tertiary)]">
                   Started {formatDateTime(activeSession.started_at)}
-                  {activeSession.completed_at ? ` · Completed ${formatDateTime(activeSession.completed_at)}` : ""}
-                  {activeSession.notes ? ` · ${activeSession.notes}` : ""}
+                  {activeSession.completed_at ? ` - Completed ${formatDateTime(activeSession.completed_at)}` : ""}
+                  {activeSession.notes ? ` - ${activeSession.notes}` : ""}
                 </p>
               ) : (
                 <p className="mt-1 text-sm text-[var(--text-secondary)]">
@@ -660,7 +660,7 @@ export default function StockTakePage() {
                         <div>
                           <p className="text-sm font-bold text-[var(--text-primary)]">Count Progress</p>
                           <p className="text-xs text-[var(--text-tertiary)]">
-                            {activeSession.counted_line_count} of {activeSession.line_count} lines counted · {activeSession.remaining_line_count} remaining
+                            {activeSession.counted_line_count} of {activeSession.line_count} lines counted - {activeSession.remaining_line_count} remaining
                           </p>
                         </div>
                       </div>
@@ -700,7 +700,7 @@ export default function StockTakePage() {
                       <div className="text-xs text-[var(--text-tertiary)]">
                         {pendingLines.length > 0
                           ? `${pendingLines.length} product(s) still need counts before completing`
-                          : "All products counted — ready to complete"}
+                          : "All products counted  -  ready to complete"}
                       </div>
                       <Button
                         type="button"
@@ -751,8 +751,8 @@ export default function StockTakePage() {
                                 {selectedProduct.name}
                               </span>
                               <span className="text-[10px] font-mono text-[var(--primary-600)]">
-                                {selectedProduct.sku} · System: {formatQty(selectedProduct.quantity_on_hand ?? 0)}
-                                {activeLine ? ` · Last count: ${activeLine.counted_qty ?? "—"}` : ""}
+                                {selectedProduct.sku} - System: {formatQty(selectedProduct.quantity_on_hand ?? 0)}
+                                {activeLine ? ` - Last count: ${activeLine.counted_qty ?? " - "}` : ""}
                               </span>
                             </div>
                           </div>
@@ -871,7 +871,7 @@ export default function StockTakePage() {
                         <h3 className="text-sm font-bold text-[var(--text-primary)]">Counted Products</h3>
                         <p className="text-[10px] text-[var(--text-tertiary)]">
                           {activeSession.lines?.length ?? 0} item{(activeSession.lines?.length ?? 0) !== 1 ? "s" : ""}
-                          {pendingLines.length > 0 ? ` · ${pendingLines.length} pending` : ""}
+                          {pendingLines.length > 0 ? ` - ${pendingLines.length} pending` : ""}
                         </p>
                       </div>
                     </div>
@@ -1031,7 +1031,7 @@ export default function StockTakePage() {
           />
           <Input
             label="Notes"
-            placeholder="Optional — e.g. Warehouse A, Shelf 1-5"
+            placeholder="Optional  -  e.g. Warehouse A, Shelf 1-5"
             value={sessionForm.notes}
             onChange={(event) => setSessionForm((prev) => ({ ...prev, notes: event.target.value }))}
           />

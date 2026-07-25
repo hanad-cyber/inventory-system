@@ -4,7 +4,7 @@ from io import BytesIO
 from django.http import HttpResponse
 from django.utils import timezone
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
@@ -58,14 +58,20 @@ def _estimate_col_widths(headers, rows, available_width):
             max_lengths[index] = max(max_lengths[index], len(_stringify(value)))
 
     total = sum(max_lengths) or len(headers)
-    return [max(available_width * (length / total), 40) for length in max_lengths]
+    widths = [max(available_width * (length / total), 40) for length in max_lengths]
+    width_total = sum(widths)
+    if width_total > available_width:
+        scale = available_width / width_total
+        widths = [width * scale for width in widths]
+    return widths
 
 
 def _pdf_response(filename, title, headers, rows, subtitle=""):
+    page_size = landscape(A4) if len(headers) > 7 else A4
     buffer = BytesIO()
     document = SimpleDocTemplate(
         buffer,
-        pagesize=A4,
+        pagesize=page_size,
         leftMargin=16 * mm,
         rightMargin=16 * mm,
         topMargin=18 * mm,
@@ -154,7 +160,7 @@ def _pdf_response(filename, title, headers, rows, subtitle=""):
         canvas.setFont("Helvetica", 8)
         canvas.drawString(doc.leftMargin, 10 * mm, f"Generated {timezone.localtime(timezone.now()).strftime('%Y-%m-%d %H:%M %Z')}")
         canvas.drawRightString(
-            A4[0] - doc.rightMargin,
+            page_size[0] - doc.rightMargin,
             10 * mm,
             f"Page {canvas.getPageNumber()}",
         )

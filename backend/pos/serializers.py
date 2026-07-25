@@ -2,7 +2,7 @@ from decimal import Decimal
 
 from rest_framework import serializers
 
-from pos.models import CashierShift, Payment, PaymentMethod, Return, ReturnItem, Sale, SaleItem
+from pos.models import CashierShift, DiscountApproval, Payment, PaymentMethod, Return, ReturnItem, Sale, SaleItem
 
 
 class SaleItemInputSerializer(serializers.Serializer):
@@ -22,12 +22,61 @@ class PaymentInputSerializer(serializers.Serializer):
     provider_ref = serializers.CharField(required=False, allow_blank=True)
     metadata = serializers.JSONField(required=False)
 
+    def validate_method(self, value):
+        # A client-supplied reference is not proof that a card or mobile-money
+        # payment actually happened. Those methods stay unavailable until this
+        # endpoint is connected to, and verifies with, the payment provider.
+        if value != PaymentMethod.CASH:
+            raise serializers.ValidationError(
+                "Only cash payments are supported until a verified card or mobile-money payment integration is enabled."
+            )
+        return value
+
 
 class SaleCreateSerializer(serializers.Serializer):
-    items = SaleItemInputSerializer(many=True)
-    payments = PaymentInputSerializer(many=True)
+    items = SaleItemInputSerializer(many=True, allow_empty=False)
+    payments = PaymentInputSerializer(many=True, allow_empty=False)
     tax = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0"), default=Decimal("0"))
+    # Kept as an explicit field so old clients receive a clear error instead of
+    # silently losing a submitted discount. All non-zero discounts now require
+    # a one-time manager approval ID.
     discount = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0"), default=Decimal("0"))
+    discount_approval_id = serializers.UUIDField(required=False, allow_null=True)
+
+    def validate_discount(self, value):
+        if value != Decimal("0.00"):
+            raise serializers.ValidationError("Request a manager-approved discount instead of submitting a direct discount.")
+        return value
+
+
+class DiscountApprovalRequestSerializer(serializers.Serializer):
+    items = SaleItemInputSerializer(many=True, allow_empty=False)
+    tax = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0"), default=Decimal("0"))
+    discount = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01"))
+    reason = serializers.CharField(max_length=255, min_length=3, trim_whitespace=True)
+    manager_email = serializers.EmailField()
+    manager_pin = serializers.RegexField(r"^\d{4,6}$", write_only=True)
+
+
+class DiscountApprovalSerializer(serializers.ModelSerializer):
+    approved_by_email = serializers.EmailField(source="approved_by.email", read_only=True)
+    total_after_discount = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DiscountApproval
+        fields = (
+            "id",
+            "approved_subtotal",
+            "tax_amount",
+            "discount_amount",
+            "reason",
+            "expires_at",
+            "approved_by_email",
+            "total_after_discount",
+        )
+
+    def get_total_after_discount(self, approval):
+        return approval.approved_subtotal + approval.tax_amount - approval.discount_amount
 
 
 class ReturnItemInputSerializer(serializers.Serializer):
@@ -72,6 +121,7 @@ class PaymentSerializer(serializers.ModelSerializer):
 class SaleSerializer(serializers.ModelSerializer):
     items = SaleItemSerializer(many=True, read_only=True)
     payments = PaymentSerializer(many=True, read_only=True)
+    discount_approved_by_email = serializers.EmailField(source="discount_approved_by.email", read_only=True, allow_null=True)
 
     class Meta:
         model = Sale
@@ -83,6 +133,9 @@ class SaleSerializer(serializers.ModelSerializer):
             "subtotal",
             "tax",
             "discount",
+            "discount_reason",
+            "discount_approved_by",
+            "discount_approved_by_email",
             "total",
             "paid_total",
             "created_at",

@@ -11,26 +11,30 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         users = [
-            ("admin@example.com", "admin", UserRole.ADMIN, "1234"),
-            ("manager@example.com", "manager", UserRole.MANAGER, "1234"),
-            ("clerk@example.com", "clerk", UserRole.CLERK, "1234"),
-            ("cashier@example.com", "cashier", UserRole.CASHIER, "1234"),
+            ("admin@example.com", "admin", UserRole.ADMIN, None, None),
+            ("manager@example.com", "manager", UserRole.MANAGER, None, "1234"),
+            ("clerk@example.com", "clerk", UserRole.CLERK, None, None),
+            ("cashier@example.com", "cashier", UserRole.CASHIER, "1234", None),
         ]
 
-        for email, username, role, pin in users:
+        for email, username, role, cashier_pin, approval_pin in users:
             user, created = User.objects.get_or_create(
                 email=email,
                 defaults={
                     "username": username,
                     "role": role,
                     "is_active": True,
-                    "cashier_pin_hash": make_password(pin) if pin else None,
+                    "cashier_pin_hash": make_password(cashier_pin) if cashier_pin else None,
+                    "approval_pin_hash": make_password(approval_pin) if approval_pin else None,
                 },
             )
             if created:
                 user.set_password("StrongPass123!")
                 user.save()
                 self.stdout.write(self.style.SUCCESS(f"Created user {email}"))
+            elif role == UserRole.MANAGER and not user.approval_pin_hash:
+                user.approval_pin_hash = make_password(approval_pin)
+                user.save(update_fields=["approval_pin_hash", "updated_at"])
 
         products = [
             ("SKU-BAT-001", "Battery Pack", "Power", "pcs", "19.99", "15"),

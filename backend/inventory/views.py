@@ -13,9 +13,11 @@ def _paginate(request, queryset, default_page_size=50, max_page_size=200):
     The caller serializes results afterwards.
     """
     try:
-        page_size = min(int(request.query_params.get("page_size", default_page_size)), max_page_size)
+        page_size = int(request.query_params.get("page_size", default_page_size))
     except (ValueError, TypeError):
         page_size = default_page_size
+    page_size = min(max(page_size, 1), max_page_size)
+
     try:
         page = max(int(request.query_params.get("page", 1)), 1)
     except (ValueError, TypeError):
@@ -455,14 +457,10 @@ class AuditTrailView(APIView):
         if event_type:
             queryset = queryset.filter(event_type=event_type)
 
-        page_size = min(int(request.query_params.get("page_size", 50)), 100)
-        page = max(int(request.query_params.get("page", 1)), 1)
-        total = queryset.count()
-        offset = (page - 1) * page_size
-        events = queryset[offset : offset + page_size]
+        paged = _paginate(request, queryset, default_page_size=50, max_page_size=100)
 
         results = []
-        for event in events:
+        for event in paged["results_qs"]:
             results.append(
                 {
                     "id": str(event.id),
@@ -476,4 +474,10 @@ class AuditTrailView(APIView):
                 }
             )
 
-        return Response({"count": total, "results": results})
+        return Response({
+            "count": paged["count"],
+            "page": paged["page"],
+            "page_size": paged["page_size"],
+            "total_pages": paged["total_pages"],
+            "results": results,
+        })

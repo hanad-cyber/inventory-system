@@ -1,13 +1,19 @@
 from django.shortcuts import get_object_or_404
+from django.utils.decorators import method_decorator
+from django_ratelimit.decorators import ratelimit
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.permissions import RequirePermission
+from accounts.models import User, UserRole
+from accounts.permissions import RequireCashierPosTerminalSession, RequirePermission, RequirePosTerminalSession
+from accounts.pos_sessions import verify_manager_approval_pin
 from django.utils import timezone
 from pos.models import CashierShift, Sale
 from pos.serializers import (
     CashierShiftSerializer,
+    DiscountApprovalRequestSerializer,
+    DiscountApprovalSerializer,
     ReturnCreateSerializer,
     ReturnSerializer,
     SaleCreateSerializer,
@@ -15,11 +21,18 @@ from pos.serializers import (
     ShiftCloseSerializer,
     ShiftOpenSerializer,
 )
-from pos.services import close_shift, create_return, create_sale, get_current_shift, open_shift
+from pos.services import (
+    close_shift,
+    create_discount_approval,
+    create_return,
+    create_sale,
+    get_current_shift,
+    open_shift,
+)
 
 
 class ShiftOpenView(APIView):
-    permission_classes = [RequirePermission]
+    permission_classes = [RequirePermission, RequirePosTerminalSession]
     required_permission = "process_sale"
 
     def post(self, request):
@@ -30,7 +43,7 @@ class ShiftOpenView(APIView):
 
 
 class ShiftCloseView(APIView):
-    permission_classes = [RequirePermission]
+    permission_classes = [RequirePermission, RequirePosTerminalSession]
     required_permission = "process_sale"
 
     def post(self, request):
@@ -41,7 +54,7 @@ class ShiftCloseView(APIView):
 
 
 class SaleCreateView(APIView):
-    permission_classes = [RequirePermission]
+    permission_classes = [RequirePermission, RequirePosTerminalSession]
     required_permission = "process_sale"
 
     def post(self, request):
@@ -55,13 +68,49 @@ class SaleCreateView(APIView):
             payments_data=serializer.validated_data["payments"],
             tax=serializer.validated_data.get("tax", 0),
             discount=serializer.validated_data.get("discount", 0),
+            discount_approval_id=serializer.validated_data.get("discount_approval_id"),
             idempotency_key=idempotency_key or None,
         )
         return Response(SaleSerializer(sale).data, status=status.HTTP_201_CREATED)
 
 
+class DiscountApprovalCreateView(APIView):
+    """Let a manager approve one cashier's exact cart without sharing a reusable credential."""
+
+    permission_classes = [RequirePermission, RequirePosTerminalSession]
+    required_permission = "process_sale"
+
+    @method_decorator(ratelimit(key="ip", rate="10/m", method="POST", block=True))
+    def post(self, request):
+        serializer = DiscountApprovalRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        manager = (
+            User.objects.filter(
+                email__iexact=data["manager_email"].strip(),
+                role=UserRole.MANAGER,
+                is_active=True,
+            )
+            .only("id", "email", "role", "is_active", "approval_pin_hash")
+            .first()
+        )
+        if manager is None or not verify_manager_approval_pin(manager, data["manager_pin"]):
+            return Response({"detail": "Manager authorization failed."}, status=status.HTTP_403_FORBIDDEN)
+
+        approval = create_discount_approval(
+            cashier=request.user,
+            approved_by=manager,
+            items_data=data["items"],
+            tax=data.get("tax", 0),
+            discount=data["discount"],
+            reason=data["reason"],
+        )
+        return Response(DiscountApprovalSerializer(approval).data, status=status.HTTP_201_CREATED)
+
+
 class ReturnCreateView(APIView):
-    permission_classes = [RequirePermission]
+    permission_classes = [RequirePermission, RequirePosTerminalSession]
     required_permission = "process_sale"
 
     def post(self, request):
@@ -83,7 +132,7 @@ class ReturnCreateView(APIView):
 
 
 class ReceiptView(APIView):
-    permission_classes = [RequirePermission]
+    permission_classes = [RequirePermission, RequireCashierPosTerminalSession]
     required_permission = "view_receipts"
 
     def get(self, request, sale_id):
@@ -95,7 +144,7 @@ class ReceiptView(APIView):
 
 
 class ShiftStatusView(APIView):
-    permission_classes = [RequirePermission]
+    permission_classes = [RequirePermission, RequirePosTerminalSession]
     required_permission = "process_sale"
 
     def get(self, request):

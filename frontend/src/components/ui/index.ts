@@ -1,5 +1,5 @@
-/* ═══════════════════════════════════════
-   Al-raxma UI Component Library — Barrel Export
+﻿/* ═══════════════════════════════════════
+   Al-raxma UI Component Library  -  Barrel Export
    
    Usage:
    import { Button, Card, Badge, Input, Modal } from "@/components/ui";

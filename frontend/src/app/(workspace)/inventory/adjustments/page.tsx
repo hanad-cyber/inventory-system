@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import {
   Button,
@@ -158,7 +158,7 @@ export default function AdjustmentsPage() {
       });
       addToast(
         "success",
-        `Adjustment for ${reviewTarget.productName} ${reviewTarget.action}d — ${reviewTarget.action === "approve" ? "inventory updated" : "stock unchanged"}`
+        `Adjustment for ${reviewTarget.productName} ${reviewTarget.action}d  -  ${reviewTarget.action === "approve" ? "inventory updated" : "stock unchanged"}`
       );
       setReviewModalOpen(false);
       setReviewTarget(null);
@@ -197,10 +197,10 @@ export default function AdjustmentsPage() {
       render: (a) => (
         <div className="max-w-[200px]">
           <p className="font-semibold truncate" style={{ color: "var(--text-primary)" }}>
-            {a.product_name ?? "—"}
+            {a.product_name ?? " - "}
           </p>
           <p className="text-xs font-mono" style={{ color: "var(--text-tertiary)" }}>
-            {a.product_sku ?? "—"}
+            {a.product_sku ?? " - "}
           </p>
         </div>
       ),
@@ -215,7 +215,7 @@ export default function AdjustmentsPage() {
             <User size={12} className="text-[var(--primary-600)]" />
           </div>
           <div className="flex flex-col">
-            <span className="text-sm font-medium">{a.requester_name || "—"}</span>
+            <span className="text-sm font-medium">{a.requester_name || " - "}</span>
             <span className="text-[10px] text-[var(--text-tertiary)]">{a.requested_by_email}</span>
           </div>
         </div>
@@ -526,7 +526,7 @@ export default function AdjustmentsPage() {
                 <div className="flex-1 min-w-0">
                   <span className="text-xs font-bold text-[var(--primary-800)] truncate block">{selectedProduct.name}</span>
                   <span className="text-[10px] font-mono text-[var(--primary-600)]">
-                    {selectedProduct.sku} · On hand: {selectedProduct.quantity_on_hand ?? 0}
+                    {selectedProduct.sku} - On hand: {selectedProduct.quantity_on_hand ?? 0}
                   </span>
                 </div>
               </div>
@@ -597,7 +597,7 @@ export default function AdjustmentsPage() {
                     <p className="text-[10px] text-[var(--text-tertiary)]">Current</p>
                     <p className="font-mono text-lg font-bold text-[var(--text-primary)] tabular-nums">{selectedProduct.quantity_on_hand ?? 0}</p>
                   </div>
-                  <span className="text-[var(--text-tertiary)]">→</span>
+                  <span className="text-[var(--text-tertiary)]">to</span>
                   <div className="text-center">
                     <p className="text-[10px] text-[var(--text-tertiary)]">After</p>
                     <p className={clsx(
