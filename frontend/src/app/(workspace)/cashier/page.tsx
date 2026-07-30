@@ -54,7 +54,6 @@ type ShiftStatus = "unknown" | "open" | "closed";
 type DiscountApproval = {
   id: string;
   approved_subtotal: string;
-  tax_amount: string;
   discount_amount: string;
   reason: string;
   expires_at: string;
@@ -181,7 +180,6 @@ export default function CashierPage() {
   // State
   const [items, setItems] = useState<CartItem[]>([]);
   const [paymentAmount, setPaymentAmount] = useState("");
-  const [taxAmount, setTaxAmount] = useState("");
   const [discountApproval, setDiscountApproval] = useState<DiscountApproval | null>(null);
   const [discountModalOpen, setDiscountModalOpen] = useState(false);
   const [requestedDiscount, setRequestedDiscount] = useState("");
@@ -219,15 +217,14 @@ export default function CashierPage() {
 
   const totalQty = useMemo(() => items.reduce((acc, item) => acc + Number(item.qty || 0), 0), [items]);
 
-  const parsedTaxAmount = Number(taxAmount || 0);
-  const taxValue = Number.isFinite(parsedTaxAmount) ? (subtotal * parsedTaxAmount) / 100 : 0;
   const approvalSubtotal = Number(discountApproval?.approved_subtotal ?? subtotal);
-  const approvalTax = Number(discountApproval?.tax_amount ?? taxValue);
   const discountValue = Number(discountApproval?.discount_amount ?? 0);
-  const approvedTotal = Number(discountApproval?.total_after_discount ?? subtotal + taxValue);
+  const approvedTotal = Number(discountApproval?.total_after_discount ?? subtotal - discountValue);
   const summarySubtotal = Number.isFinite(approvalSubtotal) ? approvalSubtotal : subtotal;
-  const summaryTax = Number.isFinite(approvalTax) ? approvalTax : taxValue;
-  const grandTotal = Number.isFinite(approvedTotal) ? approvedTotal : subtotal + taxValue;
+  const grandTotal = Math.max(
+    0,
+    Number.isFinite(approvedTotal) ? approvedTotal : subtotal - discountValue,
+  );
   const cartLockedByApproval = discountApproval !== null;
   const tenderedPaymentUsd = useMemo(() => {
     if (!paymentAmount.trim()) {
@@ -489,7 +486,6 @@ export default function CashierPage() {
     setTerminalLocked(true);
     setItems([]);
     setPaymentAmount("");
-    setTaxAmount("");
     setDiscountApproval(null);
     try {
       localStorage.removeItem(cartStorageKey);
@@ -563,7 +559,6 @@ export default function CashierPage() {
         method: "POST",
         body: {
           items: saleItemsPayload(),
-          tax: taxValue.toFixed(2),
           discount: requestedAmount.toFixed(2),
           reason: discountReason.trim(),
           manager_email: managerEmail.trim(),
@@ -674,16 +669,6 @@ export default function CashierPage() {
       }
     }
 
-    if (!Number.isFinite(parsedTaxAmount)) {
-      addToast("error", "Tax must be a valid number.");
-      return false;
-    }
-
-    if (taxValue < 0) {
-      addToast("error", "Tax cannot be negative.");
-      return false;
-    }
-
     if (discountApproval && Date.parse(discountApproval.expires_at) <= Date.now()) {
       setDiscountApproval(null);
       addToast("error", "The manager discount approval expired. Request it again before completing the sale.");
@@ -695,7 +680,6 @@ export default function CashierPage() {
       return false;
     }
 
-    const formattedTax = taxValue.toFixed(2);
     const normalizedPaymentAmount = paymentAmount.trim()
       ? Number(paymentAmount)
       : grandTotal;
@@ -742,7 +726,6 @@ export default function CashierPage() {
     const salePayload = {
       items: saleItemsPayload(),
       payments,
-      tax: formattedTax,
       ...(discountApproval ? { discount_approval_id: discountApproval.id } : {}),
     };
 
@@ -767,7 +750,6 @@ export default function CashierPage() {
       setReceiptModalOpen(true);
       setItems([]);
       setPaymentAmount("");
-      setTaxAmount("");
       setDiscountApproval(null);
 
 
@@ -919,10 +901,12 @@ export default function CashierPage() {
     <span class="label">Subtotal</span>
     <span class="value">${formatCurrency(sale.subtotal)}</span>
   </div>
-  <div class="row">
-    <span class="label">Tax</span>
-    <span class="value">${formatCurrency(sale.tax)}</span>
-  </div>
+  ${Number(sale.tax) !== 0 ? `
+    <div class="row">
+      <span class="label">Tax</span>
+      <span class="value">${formatCurrency(sale.tax)}</span>
+    </div>
+  ` : ""}
   <div class="row">
     <span class="label">Discount</span>
     <span class="value">${formatCurrency(sale.discount)}</span>
@@ -1372,14 +1356,10 @@ export default function CashierPage() {
 
                 <form onSubmit={submitSale} className="p-4 space-y-4">
                   {/* Summary row */}
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-2 gap-2">
                     <div className="rounded-lg bg-[var(--surface-ground)] p-2.5 text-center">
                       <p className="text-[9px] font-bold uppercase tracking-wider text-[var(--text-tertiary)]">Subtotal</p>
                       <p className="font-mono text-sm font-bold text-[var(--text-primary)] tabular-nums">{formatCurrency(summarySubtotal)}</p>
-                    </div>
-                    <div className="rounded-lg bg-[var(--surface-ground)] p-2.5 text-center">
-                      <p className="text-[9px] font-bold uppercase tracking-wider text-[var(--text-tertiary)]">Tax</p>
-                      <p className="font-mono text-sm font-bold text-[var(--text-primary)] tabular-nums">{formatCurrency(summaryTax)}</p>
                     </div>
                     <div className="rounded-lg bg-[var(--surface-ground)] p-2.5 text-center">
                       <p className="text-[9px] font-bold uppercase tracking-wider text-[var(--text-tertiary)]">Discount</p>
@@ -1387,16 +1367,7 @@ export default function CashierPage() {
                     </div>
                   </div>
 
-                  {/* Tax is retained as-is; discounts are manager-approved only. */}
-                  <div className="grid gap-2 grid-cols-2">
-                    <Input
-                      label="Tax (%)"
-                      placeholder="0.00"
-                      value={taxAmount}
-                      onChange={(e) => setTaxAmount(sanitizeNumericInput(e.target.value, { allowDecimal: true }))}
-                      className="font-mono"
-                      disabled={cartLockedByApproval}
-                    />
+                  <div>
                     {discountApproval ? (
                       <div className="rounded-xl border border-[var(--success-200)] bg-[var(--success-50)] px-3 py-2">
                         <p className="text-[10px] font-bold uppercase tracking-wider text-[var(--success-700)]">Manager discount</p>
@@ -1528,7 +1499,7 @@ export default function CashierPage() {
       >
         <div className="space-y-4">
           <div className="rounded-xl border border-[var(--primary-200)] bg-[var(--primary-50)] p-3 text-xs text-[var(--primary-800)]">
-            <p className="font-semibold">Current cart: {formatCurrency(subtotal)} merchandise + {formatCurrency(taxValue)} tax</p>
+            <p className="font-semibold">Current cart: {formatCurrency(subtotal)}</p>
             <p className="mt-1">The server will recalculate prices and bind the approval to this cart, cashier, and a short expiry.</p>
           </div>
           <Input

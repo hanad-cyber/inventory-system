@@ -1,6 +1,8 @@
 from datetime import date, datetime, time
 from io import BytesIO
+import re
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.http import HttpResponse
 from django.utils import timezone
 from reportlab.lib import colors
@@ -15,7 +17,7 @@ from accounts.permissions import RequirePermission
 from catalog.models import Product
 from config.date_utils import coerce_datetime
 from inventory.models import InventoryBalance, StockTransaction
-from pos.models import Return
+from pos.models import Return, ReturnItem
 from pos.reporting import build_sales_activity
 
 PDF_REPORT_ROW_LIMIT = 1000
@@ -40,6 +42,48 @@ def _apply_date_range(queryset, start, end):
     if end:
         return queryset.filter(created_at__lte=end)
     return queryset
+
+
+def _resolve_product(request):
+    product_id = request.query_params.get("product_id")
+    if not product_id:
+        return None
+    try:
+        return Product.objects.get(id=product_id)
+    except (Product.DoesNotExist, DjangoValidationError, ValueError, TypeError):
+        raise exceptions.ValidationError(
+            {"product_id": "Select a valid product."}
+        )
+
+
+def _date_subtitle(start, end, default):
+    if start and end:
+        return f"Filtered range: {start.date().isoformat()} to {end.date().isoformat()}."
+    if start:
+        return f"Filtered from {start.date().isoformat()}."
+    if end:
+        return f"Filtered through {end.date().isoformat()}."
+    return default
+
+
+def _with_product_subtitle(subtitle, product):
+    if not product:
+        return subtitle
+    return f"{subtitle} Product: {product.name} ({product.sku})."
+
+
+def _download_filename(base, output, product=None, start=None, end=None):
+    parts = [base]
+    if product:
+        safe_sku = re.sub(r"[^A-Za-z0-9._-]+", "-", product.sku).strip("-")
+        parts.append(safe_sku or str(product.id))
+    if start and end:
+        parts.append(f"{start.date().isoformat()}_to_{end.date().isoformat()}")
+    elif start:
+        parts.append(f"from_{start.date().isoformat()}")
+    elif end:
+        parts.append(f"through_{end.date().isoformat()}")
+    return f"{'_'.join(parts)}.{output}"
 
 
 def _stringify(value):
@@ -208,12 +252,22 @@ class BaseReportView(APIView):
         if fmt not in {"csv", "pdf"}:
             raise exceptions.ValidationError({"detail": "output must be either 'csv' or 'pdf'."})
 
+        request.report_product = _resolve_product(request)
+        request.report_start = None
+        request.report_end = None
         headers, rows, subtitle = self.get_headers_and_rows(request)
+        filename = _download_filename(
+            self.filename,
+            fmt,
+            product=request.report_product,
+            start=request.report_start,
+            end=request.report_end,
+        )
 
         if fmt == "pdf":
-            return _pdf_response(f"{self.filename}.pdf", self.title, headers, rows, subtitle=subtitle)
+            return _pdf_response(filename, self.title, headers, rows, subtitle=subtitle)
 
-        return _csv_response(f"{self.filename}.csv", headers, rows)
+        return _csv_response(filename, headers, rows)
 
 
 class StockOnHandReportView(BaseReportView):
@@ -221,9 +275,13 @@ class StockOnHandReportView(BaseReportView):
     title = "Stock on Hand"
 
     def get_headers_and_rows(self, request):
+        product = request.report_product
         headers = ["SKU", "Product", "Category", "Qty On Hand", "Reorder Level", "Average Cost"]
         rows = []
-        for balance in InventoryBalance.objects.select_related("product").all().order_by("product__sku"):
+        queryset = InventoryBalance.objects.select_related("product")
+        if product:
+            queryset = queryset.filter(product=product)
+        for balance in queryset.order_by("product__sku"):
             rows.append(
                 [
                     balance.product.sku,
@@ -234,7 +292,10 @@ class StockOnHandReportView(BaseReportView):
                     balance.product.avg_cost,
                 ]
             )
-        return headers, rows, "Current inventory snapshot."
+        return headers, rows, _with_product_subtitle(
+            "Current inventory snapshot.",
+            product,
+        )
 
 
 class MovementsReportView(BaseReportView):
@@ -243,8 +304,13 @@ class MovementsReportView(BaseReportView):
 
     def get_headers_and_rows(self, request):
         start, end = _resolve_date_window(request)
+        request.report_start = start
+        request.report_end = end
+        product = request.report_product
         queryset = StockTransaction.objects.select_related("product")
         queryset = _apply_date_range(queryset, start, end)
+        if product:
+            queryset = queryset.filter(product=product)
 
         headers = ["Date", "Type", "SKU", "Product", "Qty Delta", "Reason", "Reference"]
         rows = []
@@ -264,15 +330,8 @@ class MovementsReportView(BaseReportView):
                 ]
             )
 
-        subtitle = (
-            f"Filtered range: {start.date().isoformat()}" if start else "Latest movement history"
-        )
-        if start and end:
-            subtitle = f"Filtered range: {start.date().isoformat()} to {end.date().isoformat()}"
-        elif end:
-            subtitle = f"Filtered through {end.date().isoformat()}"
-
-        return headers, rows, subtitle
+        subtitle = _date_subtitle(start, end, "Latest movement history.")
+        return headers, rows, _with_product_subtitle(subtitle, product)
 
 
 class SalesReportView(BaseReportView):
@@ -281,13 +340,9 @@ class SalesReportView(BaseReportView):
 
     def get_headers_and_rows(self, request):
         start, end = _resolve_date_window(request)
-        product = None
-        product_id = request.query_params.get("product_id")
-        if product_id:
-            try:
-                product = Product.objects.get(id=product_id)
-            except (Product.DoesNotExist, ValueError):
-                raise exceptions.ValidationError({"product_id": "Select a valid product."})
+        request.report_start = start
+        request.report_end = end
+        product = request.report_product
 
         activity = build_sales_activity(start=start, end=end, product=product)
         headers = [
@@ -320,17 +375,8 @@ class SalesReportView(BaseReportView):
         if request.query_params.get("output", "csv").lower() == "pdf":
             rows = rows[:PDF_REPORT_ROW_LIMIT]
 
-        subtitle = "Latest sales activity."
-        if start and end:
-            subtitle = f"Filtered range: {start.date().isoformat()} to {end.date().isoformat()}"
-        elif start:
-            subtitle = f"Filtered from {start.date().isoformat()}"
-        elif end:
-            subtitle = f"Filtered through {end.date().isoformat()}"
-        if product:
-            subtitle = f"{subtitle} Product: {product.name} ({product.sku})."
-
-        return headers, rows, subtitle
+        subtitle = _date_subtitle(start, end, "Latest sales activity.")
+        return headers, rows, _with_product_subtitle(subtitle, product)
 
 
 class ReturnsReportView(BaseReportView):
@@ -339,6 +385,54 @@ class ReturnsReportView(BaseReportView):
 
     def get_headers_and_rows(self, request):
         start, end = _resolve_date_window(request)
+        request.report_start = start
+        request.report_end = end
+        product = request.report_product
+
+        if product:
+            queryset = ReturnItem.objects.select_related(
+                "return_record__sale",
+                "return_record__cashier",
+                "sale_item__product",
+            ).filter(sale_item__product=product)
+            if start and end:
+                queryset = queryset.filter(return_record__created_at__range=[start, end])
+            elif start:
+                queryset = queryset.filter(return_record__created_at__gte=start)
+            elif end:
+                queryset = queryset.filter(return_record__created_at__lte=end)
+
+            headers = [
+                "Date",
+                "Return ID",
+                "Sale Receipt",
+                "Cashier",
+                "Reason",
+                "Product",
+                "SKU",
+                "Returned Quantity",
+                "Product Refund",
+            ]
+            rows_queryset = queryset.order_by("-return_record__created_at")
+            if request.query_params.get("output", "csv").lower() == "pdf":
+                rows_queryset = rows_queryset[:PDF_REPORT_ROW_LIMIT]
+            rows = [
+                [
+                    item.return_record.created_at.isoformat(),
+                    str(item.return_record_id),
+                    item.return_record.sale.receipt_no,
+                    item.return_record.cashier.email,
+                    item.return_record.reason,
+                    item.sale_item.product.name,
+                    item.sale_item.product.sku,
+                    item.qty,
+                    item.line_refund,
+                ]
+                for item in rows_queryset
+            ]
+            subtitle = _date_subtitle(start, end, "Latest refund activity.")
+            return headers, rows, _with_product_subtitle(subtitle, product)
+
         queryset = Return.objects.select_related("sale", "cashier")
         queryset = _apply_date_range(queryset, start, end)
 
@@ -359,12 +453,8 @@ class ReturnsReportView(BaseReportView):
                 ]
             )
 
-        subtitle = "Latest refund activity."
-        if start and end:
-            subtitle = f"Filtered range: {start.date().isoformat()} to {end.date().isoformat()}"
-        elif start:
-            subtitle = f"Filtered from {start.date().isoformat()}"
-        elif end:
-            subtitle = f"Filtered through {end.date().isoformat()}"
-
-        return headers, rows, subtitle
+        return headers, rows, _date_subtitle(
+            start,
+            end,
+            "Latest refund activity.",
+        )

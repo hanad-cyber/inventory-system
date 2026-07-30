@@ -103,7 +103,7 @@ export default function ReportsPage() {
         output,
         start_date: report.dated ? range.startDate : undefined,
         end_date: report.dated ? range.endDate : undefined,
-        product_id: report.id === "sales" ? productId : undefined,
+        product_id: productId || undefined,
       });
       const { blob, filename } = await apiBlobRequest(path);
       const url = URL.createObjectURL(blob);
@@ -135,7 +135,7 @@ export default function ReportsPage() {
           </div>
           <DateRangeFilter preset={preset} {...range} onChange={changeRange} />
           <div className="min-w-0 flex-1 sm:min-w-72">
-            <ProductFilter products={products} value={productId} onChange={setProductId} label="Sales product" />
+            <ProductFilter products={products} value={productId} onChange={setProductId} label="Product" />
           </div>
         </div>
       </div>

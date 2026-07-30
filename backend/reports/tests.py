@@ -9,7 +9,7 @@ from rest_framework.test import APITestCase
 
 from accounts.models import User, UserRole
 from catalog.models import Product
-from inventory.models import InventoryBalance
+from inventory.models import InventoryBalance, StockTransaction, StockTransactionType
 from pos.models import Return, ReturnItem, Sale, SaleItem, SaleStatus
 
 
@@ -166,6 +166,199 @@ class ReportsTests(APITestCase):
             },
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_stock_report_filters_the_same_product_in_csv_and_pdf(self):
+        other_product = Product.objects.create(
+            sku="SKU-STOCK-B",
+            name="Other Stock Product",
+            unit="pcs",
+            selling_price=Decimal("8.00"),
+        )
+        other_balance = InventoryBalance.objects.get(product=other_product)
+        other_balance.quantity_on_hand = Decimal("9")
+        other_balance.save()
+        self.client.force_authenticate(self.manager)
+        params = {"product_id": str(self.product.id)}
+
+        csv_response = self.client.get(
+            "/api/v1/reports/stock-on-hand",
+            {**params, "output": "csv"},
+        )
+        csv_text = csv_response.content.decode("utf-8")
+        self.assertEqual(csv_response.status_code, status.HTTP_200_OK)
+        self.assertIn(self.product.sku, csv_text)
+        self.assertNotIn(other_product.sku, csv_text)
+
+        with patch("reports.views._pdf_response") as pdf_response:
+            pdf_response.return_value = HttpResponse(b"%PDF", content_type="application/pdf")
+            response = self.client.get(
+                "/api/v1/reports/stock-on-hand",
+                {**params, "output": "pdf"},
+            )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(pdf_response.call_args.args[3])
+        self.assertTrue(
+            all(row[0] == self.product.sku for row in pdf_response.call_args.args[3])
+        )
+        self.assertIn(self.product.sku, pdf_response.call_args.kwargs["subtitle"])
+
+    def test_movements_report_combines_product_and_date_filters_for_csv_and_pdf(self):
+        other_product = Product.objects.create(
+            sku="SKU-MOVE-B",
+            name="Other Movement Product",
+            unit="pcs",
+            selling_price=Decimal("8.00"),
+        )
+        recent_a = StockTransaction.objects.create(
+            product=self.product,
+            type=StockTransactionType.ADJUSTMENT,
+            qty_delta=Decimal("2"),
+            reason="Recent A",
+            performed_by=self.manager,
+        )
+        StockTransaction.objects.create(
+            product=other_product,
+            type=StockTransactionType.ADJUSTMENT,
+            qty_delta=Decimal("3"),
+            reason="Recent B",
+            performed_by=self.manager,
+        )
+        old_a = StockTransaction.objects.create(
+            product=self.product,
+            type=StockTransactionType.ADJUSTMENT,
+            qty_delta=Decimal("4"),
+            reason="Old A",
+            performed_by=self.manager,
+        )
+        StockTransaction.objects.filter(id=old_a.id).update(
+            created_at=timezone.now() - timedelta(days=45)
+        )
+        today = timezone.localdate().isoformat()
+        params = {
+            "start_date": today,
+            "end_date": today,
+            "product_id": str(self.product.id),
+        }
+        self.client.force_authenticate(self.manager)
+
+        csv_response = self.client.get(
+            "/api/v1/reports/movements",
+            {**params, "output": "csv"},
+        )
+        csv_text = csv_response.content.decode("utf-8")
+        self.assertEqual(csv_response.status_code, status.HTTP_200_OK)
+        self.assertIn(recent_a.reason, csv_text)
+        self.assertNotIn(other_product.sku, csv_text)
+        self.assertNotIn("Old A", csv_text)
+
+        with patch("reports.views._pdf_response") as pdf_response:
+            pdf_response.return_value = HttpResponse(b"%PDF", content_type="application/pdf")
+            response = self.client.get(
+                "/api/v1/reports/movements",
+                {**params, "output": "pdf"},
+            )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        pdf_rows = pdf_response.call_args.args[3]
+        self.assertTrue(pdf_rows)
+        self.assertTrue(all(row[2] == self.product.sku for row in pdf_rows))
+
+    def test_returns_report_filters_return_items_and_product_refunds(self):
+        other_product = Product.objects.create(
+            sku="SKU-RETURN-B",
+            name="Other Returned Product",
+            unit="pcs",
+            selling_price=Decimal("7.00"),
+        )
+        other_sale_item = SaleItem.objects.create(
+            sale=self.recent_sale,
+            product=other_product,
+            qty=Decimal("1"),
+            unit_price=Decimal("7.00"),
+            line_total=Decimal("7.00"),
+        )
+        ReturnItem.objects.create(
+            return_record=self.return_record,
+            sale_item=other_sale_item,
+            qty=Decimal("1"),
+            line_refund=Decimal("7.00"),
+        )
+        today = timezone.localdate().isoformat()
+        params = {
+            "start_date": today,
+            "end_date": today,
+            "product_id": str(self.product.id),
+        }
+        self.client.force_authenticate(self.manager)
+
+        csv_response = self.client.get(
+            "/api/v1/reports/returns",
+            {**params, "output": "csv"},
+        )
+        csv_text = csv_response.content.decode("utf-8")
+        self.assertEqual(csv_response.status_code, status.HTTP_200_OK)
+        self.assertIn(
+            "Product,SKU,Returned Quantity,Product Refund",
+            csv_text,
+        )
+        self.assertIn(self.product.sku, csv_text)
+        self.assertNotIn(other_product.sku, csv_text)
+        self.assertIn(",1.00,15.00", csv_text)
+
+        with patch("reports.views._pdf_response") as pdf_response:
+            pdf_response.return_value = HttpResponse(b"%PDF", content_type="application/pdf")
+            response = self.client.get(
+                "/api/v1/reports/returns",
+                {**params, "output": "pdf"},
+            )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        pdf_rows = pdf_response.call_args.args[3]
+        self.assertTrue(pdf_rows)
+        self.assertTrue(all(row[6] == self.product.sku for row in pdf_rows))
+        self.assertTrue(all(row[8] == Decimal("15.00") for row in pdf_rows))
+
+    def test_all_reports_reject_invalid_and_unknown_product_ids(self):
+        self.client.force_authenticate(self.manager)
+        paths = (
+            "/api/v1/reports/stock-on-hand",
+            "/api/v1/reports/movements",
+            "/api/v1/reports/sales",
+            "/api/v1/reports/returns",
+        )
+        for path in paths:
+            for product_id in (
+                "not-a-uuid",
+                "00000000-0000-0000-0000-000000000000",
+            ):
+                with self.subTest(path=path, product_id=product_id):
+                    response = self.client.get(
+                        path,
+                        {"output": "csv", "product_id": product_id},
+                    )
+                    self.assertEqual(
+                        response.status_code,
+                        status.HTTP_400_BAD_REQUEST,
+                    )
+                    self.assertEqual(
+                        response.data["product_id"],
+                        "Select a valid product.",
+                    )
+
+    def test_filtered_report_filename_contains_product_and_dates(self):
+        self.client.force_authenticate(self.manager)
+        response = self.client.get(
+            "/api/v1/reports/sales",
+            {
+                "output": "pdf",
+                "product_id": str(self.product.id),
+                "start_date": "2026-07-01",
+                "end_date": "2026-07-31",
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn(
+            'filename="sales_SKU-RPT_2026-07-01_to_2026-07-31.pdf"',
+            response["Content-Disposition"],
+        )
 
     def test_returns_report_filters_rows(self):
         self.client.force_authenticate(self.manager)

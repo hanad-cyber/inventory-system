@@ -120,6 +120,23 @@ export type PurchaseOrderLine = {
   remaining_qty: string;
   unit_cost: string;
   item_total: string;
+  ordered_unit_cost: string;
+  ordered_total: string;
+};
+
+export type PurchaseOrderReceiptHistory = {
+  id: string;
+  product: string;
+  product_name: string;
+  product_sku: string;
+  quantity_received: string;
+  actual_unit_cost: string | null;
+  actual_total: string | null;
+  received_at: string;
+  received_by: string;
+  received_by_email: string;
+  purchase_order_id: string;
+  purchase_order_reference: string;
 };
 
 export type PurchaseOrder = {
@@ -145,6 +162,9 @@ export type PurchaseOrder = {
   total_quantity_ordered: string;
   total_quantity_received: string;
   order_total: string;
+  ordered_total: string;
+  actual_received_total: string;
+  receipt_history: PurchaseOrderReceiptHistory[];
 };
 
 export type PaginatedResponse<T> = {

@@ -9,7 +9,7 @@ from accounts.models import User, UserRole
 from accounts.pos_sessions import create_pos_session
 from catalog.models import Product
 from inventory.models import InventoryBalance
-from pos.models import PaymentMethod, Sale
+from pos.models import DiscountApproval, PaymentMethod, Sale, SaleStatus
 from pos.services import close_shift, create_discount_approval, create_return, create_sale, open_shift
 
 
@@ -58,6 +58,101 @@ class PosTests(APITestCase):
 
         balance = InventoryBalance.objects.get(product=self.product)
         self.assertEqual(balance.quantity_on_hand, Decimal("48"))
+
+    def test_new_sale_omits_tax_and_stores_zero_with_correct_cash_total(self):
+        response = self.client.post(
+            "/api/v1/pos/sales",
+            {
+                "items": [
+                    {
+                        "product_id": str(self.product.id),
+                        "qty": "2",
+                        "unit_price": "20",
+                    }
+                ],
+                "payments": [
+                    {"method": "cash", "amount": "40", "provider_ref": ""}
+                ],
+            },
+            format="json",
+            HTTP_X_IDEMPOTENCY_KEY="zero-tax-sale",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        sale = Sale.objects.get(id=response.data["id"])
+        self.assertEqual(sale.subtotal, Decimal("40.00"))
+        self.assertEqual(sale.tax, Decimal("0.00"))
+        self.assertEqual(sale.discount, Decimal("0.00"))
+        self.assertEqual(sale.total, Decimal("40.00"))
+        self.assertEqual(sale.paid_total, Decimal("40.00"))
+        self.assertEqual(sale.payments.get().amount, Decimal("40.00"))
+
+    def test_nonzero_client_tax_is_rejected_at_api_and_service_layers(self):
+        payload = {
+            "items": [
+                {
+                    "product_id": str(self.product.id),
+                    "qty": "1",
+                    "unit_price": "20",
+                }
+            ],
+            "payments": [
+                {"method": "cash", "amount": "20", "provider_ref": ""}
+            ],
+            "tax": "5.00",
+        }
+        response = self.client.post(
+            "/api/v1/pos/sales",
+            payload,
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("New sales must have tax 0", str(response.data))
+        self.assertEqual(Sale.objects.count(), 0)
+        self.assertEqual(
+            InventoryBalance.objects.get(product=self.product).quantity_on_hand,
+            Decimal("50"),
+        )
+
+        with self.assertRaises(exceptions.ValidationError):
+            create_sale(
+                cashier=self.cashier,
+                items_data=[
+                    {
+                        "product_id": self.product.id,
+                        "qty": Decimal("1"),
+                        "unit_price": Decimal("20"),
+                    }
+                ],
+                payments_data=[
+                    {"method": PaymentMethod.CASH, "amount": Decimal("20")}
+                ],
+                tax=Decimal("5.00"),
+            )
+        self.assertEqual(Sale.objects.count(), 0)
+
+    def test_nonzero_tax_cannot_be_added_to_discount_approval(self):
+        response = self.client.post(
+            "/api/v1/pos/discount-approvals",
+            {
+                "items": [
+                    {
+                        "product_id": str(self.product.id),
+                        "qty": "1",
+                        "unit_price": "20",
+                    }
+                ],
+                "tax": "2.00",
+                "discount": "5",
+                "reason": "Display item",
+                "manager_email": self.manager.email,
+                "manager_pin": "5678",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("New sales must have tax 0", str(response.data))
+        self.assertEqual(DiscountApproval.objects.count(), 0)
 
     def test_unverified_card_and_mobile_money_payments_are_rejected_without_stock_movement(self):
         for method in (PaymentMethod.CARD, PaymentMethod.MOBILE_MONEY):
@@ -214,6 +309,9 @@ class PosTests(APITestCase):
         )
 
         self.assertEqual(return_record.refund_total, Decimal("15.00"))
+        self.assertEqual(sale.tax, Decimal("0.00"))
+        self.assertEqual(sale.total, Decimal("30.00"))
+        self.assertEqual(sale.paid_total, Decimal("30.00"))
 
     def test_inactive_product_cannot_be_sold(self):
         self.product.is_active = False
@@ -291,7 +389,6 @@ class PosTests(APITestCase):
             "/api/v1/pos/discount-approvals",
             {
                 "items": [{"product_id": str(self.product.id), "qty": "1", "unit_price": "20"}],
-                "tax": "0",
                 "discount": "5",
                 "reason": "Display item",
                 "manager_email": self.manager.email,
@@ -307,13 +404,53 @@ class PosTests(APITestCase):
             {
                 "items": [{"product_id": str(self.product.id), "qty": "1", "unit_price": "20"}],
                 "payments": [{"method": "cash", "amount": "15", "provider_ref": ""}],
-                "tax": "0",
                 "discount_approval_id": approval_response.data["id"],
             },
             format="json",
         )
         self.assertEqual(sale_response.status_code, status.HTTP_201_CREATED)
         self.assertEqual(sale_response.data["discount"], "5.00")
+        self.assertEqual(sale_response.data["tax"], "0.00")
+        self.assertEqual(sale_response.data["total"], "15.00")
+        self.assertEqual(sale_response.data["paid_total"], "15.00")
+
+    def test_historical_sale_tax_is_preserved_and_receipt_remains_accurate(self):
+        historical_sale = Sale.objects.create(
+            receipt_no="R-HISTORICAL-TAX",
+            cashier=self.cashier,
+            status=SaleStatus.PAID,
+            subtotal=Decimal("20.00"),
+            tax=Decimal("2.00"),
+            discount=Decimal("0.00"),
+            total=Decimal("22.00"),
+            paid_total=Decimal("22.00"),
+        )
+
+        new_sale = create_sale(
+            cashier=self.cashier,
+            items_data=[
+                {
+                    "product_id": self.product.id,
+                    "qty": Decimal("1"),
+                    "unit_price": Decimal("20"),
+                }
+            ],
+            payments_data=[
+                {"method": PaymentMethod.CASH, "amount": Decimal("20")}
+            ],
+        )
+
+        historical_sale.refresh_from_db()
+        self.assertEqual(historical_sale.tax, Decimal("2.00"))
+        self.assertEqual(historical_sale.total, Decimal("22.00"))
+        self.assertEqual(new_sale.tax, Decimal("0.00"))
+
+        receipt = self.client.get(
+            f"/api/v1/pos/receipts/{historical_sale.id}"
+        )
+        self.assertEqual(receipt.status_code, status.HTTP_200_OK)
+        self.assertEqual(receipt.data["tax"], "2.00")
+        self.assertEqual(receipt.data["total"], "22.00")
 
     def test_pos_sale_endpoint_requires_terminal_session(self):
         del self.client.cookies[settings.POS_SESSION_COOKIE]

@@ -8,7 +8,7 @@ import {
   type ReportDateRange,
 } from "@/lib/report-date-ranges";
 import type { Product } from "@/lib/types";
-import { Search } from "lucide-react";
+import { Search, X } from "lucide-react";
 import { useMemo, useState } from "react";
 
 type DateRangeFilterProps = ReportDateRange & {
@@ -92,13 +92,13 @@ export function ProductFilter({ products, value, onChange, label = "Find product
     { value: "", label: "All products" },
     ...visibleProducts.map((product) => ({
       value: product.id,
-      label: `${product.name} (${product.sku})`,
+      label: `${product.name} (${product.sku})${product.is_active === false ? " — Inactive" : ""}`,
     })),
   ];
   if (selectedProduct && !visibleProducts.some((product) => product.id === value)) {
     options.push({
       value: selectedProduct.id,
-      label: `${selectedProduct.name} (${selectedProduct.sku})`,
+      label: `${selectedProduct.name} (${selectedProduct.sku})${selectedProduct.is_active === false ? " — Inactive" : ""}`,
     });
   }
 
@@ -117,6 +117,28 @@ export function ProductFilter({ products, value, onChange, label = "Find product
         options={options}
         onChange={(event) => onChange(event.target.value)}
       />
+      {selectedProduct && (
+        <div className="flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--surface-ground)] px-3 py-2 text-xs">
+          <span className="min-w-0 text-[var(--text-secondary)]">
+            Selected:{" "}
+            <strong className="text-[var(--text-primary)]">
+              {selectedProduct.name} ({selectedProduct.sku})
+            </strong>
+            {selectedProduct.is_active === false ? " — Inactive" : ""}
+          </span>
+          <button
+            type="button"
+            className="inline-flex shrink-0 items-center gap-1 font-semibold text-[var(--primary-600)] hover:text-[var(--primary-700)]"
+            onClick={() => {
+              onChange("");
+              setSearch("");
+            }}
+          >
+            <X size={13} />
+            Clear selection
+          </button>
+        </div>
+      )}
     </div>
   );
 }

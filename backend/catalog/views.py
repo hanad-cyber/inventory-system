@@ -29,26 +29,25 @@ class ProductViewSet(CatalogPermissionMixin, viewsets.ModelViewSet):
     search_fields = ["sku", "name", "category"]
     ordering_fields = ["name", "sku", "created_at"]
 
-    @transaction.atomic
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        include_inactive = (
+            self.request.query_params.get("include_inactive", "").casefold()
+            in {"1", "true", "yes"}
+        )
+        if self.action == "list" and not include_inactive:
+            queryset = queryset.filter(is_active=True)
+        return queryset
+
     def destroy(self, request, *args, **kwargs):
         product = self.get_object()
-        from accounts.models import UserRole
-        from django.db.models.deletion import ProtectedError
-        from rest_framework.exceptions import ValidationError
-
-        if request.user.role == UserRole.ADMIN:
-            try:
-                product.delete()
-            except ProtectedError:
-                product.is_active = False
-                product.save(update_fields=["is_active", "updated_at"])
-                raise ValidationError({
-                    "detail": "This product has transaction history (sales, purchases, or counts) and cannot be permanently deleted. It has been deactivated instead."
-                })
-        else:
+        if product.is_active:
             product.is_active = False
             product.save(update_fields=["is_active", "updated_at"])
-        return Response(status=status.HTTP_204_NO_CONTENT)
+        return Response(
+            {"detail": "Product archived successfully."},
+            status=status.HTTP_200_OK,
+        )
 
 
 class SupplierViewSet(CatalogPermissionMixin, viewsets.ModelViewSet):
@@ -58,12 +57,29 @@ class SupplierViewSet(CatalogPermissionMixin, viewsets.ModelViewSet):
     search_fields = ["name", "email", "phone"]
     ordering_fields = ["name", "created_at"]
 
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        include_inactive = (
+            self.request.query_params.get("include_inactive", "").casefold()
+            in {"1", "true", "yes"}
+        )
+        if self.action == "list" and not include_inactive:
+            queryset = queryset.filter(is_active=True)
+        return queryset
+
     def destroy(self, request, *args, **kwargs):
         from accounts.models import UserRole
         if request.user.role != UserRole.ADMIN:
             from rest_framework.exceptions import PermissionDenied
             raise PermissionDenied("Only Administrators can delete Suppliers.")
-        return super().destroy(request, *args, **kwargs)
+        supplier = self.get_object()
+        if supplier.is_active:
+            supplier.is_active = False
+            supplier.save(update_fields=["is_active", "updated_at"])
+        return Response(
+            {"detail": "Supplier archived successfully."},
+            status=status.HTTP_200_OK,
+        )
 
 
 class ProductCSVImportView(APIView):

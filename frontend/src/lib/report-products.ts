@@ -13,7 +13,7 @@ export async function loadAllProductOptions(): Promise<Product[]> {
 
   while (true) {
     const response = await apiRequest<Product[] | ProductPage>(
-      `/products?page=${page}&page_size=${pageSize}`,
+      `/products?page=${page}&page_size=${pageSize}&include_inactive=true`,
     );
     if (Array.isArray(response)) {
       return response;

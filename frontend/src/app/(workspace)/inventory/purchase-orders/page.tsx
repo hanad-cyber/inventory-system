@@ -1159,7 +1159,7 @@ export default function PurchaseOrdersPage() {
       >
         {viewOrder && (
           <div className="space-y-4">
-            <div className="grid gap-3 rounded-xl bg-[var(--surface-ground)] p-4 sm:grid-cols-4">
+            <div className="grid gap-3 rounded-xl bg-[var(--surface-ground)] p-4 sm:grid-cols-2 lg:grid-cols-5">
               <div>
                 <p className="text-[10px] font-bold uppercase text-[var(--text-tertiary)]">Status</p>
                 <div className="mt-1"><StatusBadge status={viewOrder.status} /></div>
@@ -1175,8 +1175,12 @@ export default function PurchaseOrdersPage() {
                 </p>
               </div>
               <div>
-                <p className="text-[10px] font-bold uppercase text-[var(--text-tertiary)]">Order Total</p>
-                <p className="mt-1 text-sm font-bold">{formatCurrency(viewOrder.order_total)}</p>
+                <p className="text-[10px] font-bold uppercase text-[var(--text-tertiary)]">Ordered Total</p>
+                <p className="mt-1 text-sm font-bold">{formatCurrency(viewOrder.ordered_total)}</p>
+              </div>
+              <div>
+                <p className="text-[10px] font-bold uppercase text-[var(--text-tertiary)]">Actual Received Cost</p>
+                <p className="mt-1 text-sm font-bold">{formatCurrency(viewOrder.actual_received_total)}</p>
               </div>
             </div>
 
@@ -1187,8 +1191,8 @@ export default function PurchaseOrdersPage() {
                     <th className="px-4 py-3">Product</th>
                     <th className="px-4 py-3 text-right">Quantity</th>
                     <th className="px-4 py-3 text-right">Received</th>
-                    <th className="px-4 py-3 text-right">Unit Cost</th>
-                    <th className="px-4 py-3 text-right">Item Total</th>
+                    <th className="px-4 py-3 text-right">Ordered Unit Cost</th>
+                    <th className="px-4 py-3 text-right">Ordered Total</th>
                     {viewOrder.status === "draft" && <th className="px-4 py-3 text-right">Remove</th>}
                   </tr>
                 </thead>
@@ -1201,8 +1205,8 @@ export default function PurchaseOrdersPage() {
                       </td>
                       <td className="px-4 py-3 text-right font-mono">{line.qty_ordered}</td>
                       <td className="px-4 py-3 text-right font-mono">{line.qty_received}</td>
-                      <td className="px-4 py-3 text-right font-mono">{formatCurrency(line.unit_cost)}</td>
-                      <td className="px-4 py-3 text-right font-mono font-bold">{formatCurrency(line.item_total)}</td>
+                      <td className="px-4 py-3 text-right font-mono">{formatCurrency(line.ordered_unit_cost)}</td>
+                      <td className="px-4 py-3 text-right font-mono font-bold">{formatCurrency(line.ordered_total)}</td>
                       {viewOrder.status === "draft" && (
                         <td className="px-4 py-3 text-right">
                           <Button
@@ -1230,6 +1234,51 @@ export default function PurchaseOrdersPage() {
                 </p>
               )}
             </div>
+
+            {viewOrder.receipt_history.length > 0 && (
+              <div>
+                <div className="mb-2 flex items-end justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-bold text-[var(--text-primary)]">Receipt History</p>
+                    <p className="text-xs text-[var(--text-secondary)]">Each delivery keeps its own quantity and actual cost.</p>
+                  </div>
+                  <p className="text-xs font-semibold text-[var(--text-secondary)]">
+                    Actual received cost: {formatCurrency(viewOrder.actual_received_total)}
+                  </p>
+                </div>
+                <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)]">
+                  <table className="w-full min-w-[900px] text-left text-sm">
+                    <thead className="bg-[var(--gray-50)] text-xs text-[var(--text-secondary)]">
+                      <tr>
+                        <th className="px-4 py-3">Product</th>
+                        <th className="px-4 py-3 text-right">Quantity Received</th>
+                        <th className="px-4 py-3 text-right">Actual Unit Cost</th>
+                        <th className="px-4 py-3 text-right">Actual Total</th>
+                        <th className="px-4 py-3">Received</th>
+                        <th className="px-4 py-3">Received By</th>
+                        <th className="px-4 py-3">PO Reference</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {viewOrder.receipt_history.map((receipt) => (
+                        <tr key={receipt.id} className="border-t border-[var(--border-subtle)]">
+                          <td className="px-4 py-3">
+                            <p className="font-semibold">{receipt.product_name}</p>
+                            <p className="font-mono text-[10px] text-[var(--text-tertiary)]">{receipt.product_sku}</p>
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono">{receipt.quantity_received}</td>
+                          <td className="px-4 py-3 text-right font-mono">{formatCurrency(receipt.actual_unit_cost ?? 0)}</td>
+                          <td className="px-4 py-3 text-right font-mono font-bold">{formatCurrency(receipt.actual_total ?? 0)}</td>
+                          <td className="px-4 py-3">{formatDateTime(receipt.received_at)}</td>
+                          <td className="px-4 py-3">{receipt.received_by_email}</td>
+                          <td className="px-4 py-3 font-mono text-xs">{receipt.purchase_order_reference}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
 
             {viewOrder.notes && (
               <div>
@@ -1432,7 +1481,7 @@ export default function PurchaseOrdersPage() {
                       error={receiveErrors[line.id]}
                     />
                     <Input
-                      label="Unit Cost ($)"
+                      label="Actual Unit Cost ($)"
                       type="text"
                       min="0.01"
                       step="0.01"
@@ -1453,6 +1502,7 @@ export default function PurchaseOrdersPage() {
                         }));
                       }}
                       error={receiveErrors[`${line.id}-cost`]}
+                      helperText={`Ordered unit cost: ${formatCurrency(line.ordered_unit_cost)}`}
                     />
                   </div>
                 )}

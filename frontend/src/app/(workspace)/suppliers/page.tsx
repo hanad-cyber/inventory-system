@@ -170,7 +170,7 @@ export default function SuppliersPage() {
     setDeleting(true);
     try {
       await apiRequest(`/suppliers/${supplierToDelete.id}`, { method: "DELETE" });
-      addToast("success", "Supplier deleted");
+      addToast("success", "Supplier archived");
       setDeleteModalOpen(false);
       setSupplierToDelete(null);
       await loadSuppliers();

@@ -43,6 +43,13 @@ class SaleCreateSerializer(serializers.Serializer):
     discount = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0"), default=Decimal("0"))
     discount_approval_id = serializers.UUIDField(required=False, allow_null=True)
 
+    def validate_tax(self, value):
+        if value != Decimal("0.00"):
+            raise serializers.ValidationError(
+                "Tax is not used. New sales must have tax 0."
+            )
+        return Decimal("0.00")
+
     def validate_discount(self, value):
         if value != Decimal("0.00"):
             raise serializers.ValidationError("Request a manager-approved discount instead of submitting a direct discount.")
@@ -56,6 +63,13 @@ class DiscountApprovalRequestSerializer(serializers.Serializer):
     reason = serializers.CharField(max_length=255, min_length=3, trim_whitespace=True)
     manager_email = serializers.EmailField()
     manager_pin = serializers.RegexField(r"^\d{4,6}$", write_only=True)
+
+    def validate_tax(self, value):
+        if value != Decimal("0.00"):
+            raise serializers.ValidationError(
+                "Tax is not used. New sales must have tax 0."
+            )
+        return Decimal("0.00")
 
 
 class DiscountApprovalSerializer(serializers.ModelSerializer):
@@ -76,7 +90,10 @@ class DiscountApprovalSerializer(serializers.ModelSerializer):
         )
 
     def get_total_after_discount(self, approval):
-        return approval.approved_subtotal + approval.tax_amount - approval.discount_amount
+        return max(
+            approval.approved_subtotal - approval.discount_amount,
+            Decimal("0.00"),
+        )
 
 
 class ReturnItemInputSerializer(serializers.Serializer):

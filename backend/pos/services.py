@@ -57,6 +57,15 @@ def _money(value):
     return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+def _require_zero_tax(value):
+    tax_amount = _money(value)
+    if tax_amount != Decimal("0.00"):
+        raise exceptions.ValidationError(
+            {"tax": "Tax is not used. New sales must have tax 0."}
+        )
+    return Decimal("0.00")
+
+
 def _is_whole_number(value):
     return Decimal(value) == Decimal(value).to_integral_value()
 
@@ -188,9 +197,7 @@ def create_discount_approval(*, cashier, approved_by, items_data, tax=Decimal("0
     if not reason:
         raise exceptions.ValidationError({"detail": "A discount reason is required."})
 
-    tax_amount = _money(tax)
-    if tax_amount < 0:
-        raise exceptions.ValidationError({"detail": "Tax cannot be negative."})
+    tax_amount = _require_zero_tax(tax)
 
     normalized_items, _ = _normalize_sale_items(items_data, lock_products=True)
     subtotal = _subtotal_for_items(normalized_items)
@@ -268,9 +275,7 @@ def create_sale(
             {"detail": "You must open a shift before processing sales. Please open a shift first."}
         )
 
-    tax_amount = _money(tax)
-    if tax_amount < 0:
-        raise exceptions.ValidationError({"detail": "Tax cannot be negative."})
+    tax_amount = _require_zero_tax(tax)
 
     if _money(discount) != Decimal("0.00"):
         raise exceptions.ValidationError(
@@ -291,7 +296,9 @@ def create_sale(
         )
         discount_amount = approval.discount_amount
 
-    total = _money(subtotal + tax_amount - discount_amount)
+    total = _money(subtotal - discount_amount)
+    if total < Decimal("0.00"):
+        raise exceptions.ValidationError({"detail": "Sale total cannot be negative."})
     if total <= 0:
         raise exceptions.ValidationError({"detail": "A normal sale must have a positive total."})
     if not payments_data:

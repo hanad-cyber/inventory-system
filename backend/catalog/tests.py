@@ -1,12 +1,22 @@
+from datetime import timedelta
 from django.core.files.uploadedfile import SimpleUploadedFile
 from decimal import Decimal
 from unittest.mock import patch
 
-from rest_framework import status
+from django.utils import timezone
+from rest_framework import exceptions, status
 from rest_framework.test import APITestCase
 
 from accounts.models import User, UserRole
-from inventory.models import InventoryBalance, StockTransaction
+from inventory.models import (
+    InventoryBalance,
+    PurchaseOrder,
+    PurchaseOrderLine,
+    StockTransaction,
+)
+from inventory.services import create_purchase_order
+from pos.models import Sale, SaleItem, SaleStatus
+from pos.services import _normalize_sale_items
 from .models import Product, Supplier
 from .serializers import ProductSerializer
 from .sku import normalize_sku, suggest_sku
@@ -167,6 +177,163 @@ class CatalogPermissionTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         results = response.data["results"] if isinstance(response.data, dict) else response.data
         self.assertEqual(results[0]["avg_cost"], "6.25")
+
+
+class CatalogArchiveTests(APITestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            email="archive-admin@example.com",
+            username="archive-admin",
+            password="StrongPass123!",
+            role=UserRole.ADMIN,
+        )
+        self.product = Product.objects.create(
+            sku="ARCHIVE-001",
+            name="Historical Product",
+            unit="pcs",
+            selling_price=Decimal("12.00"),
+        )
+        self.supplier = Supplier.objects.create(name="Historical Supplier")
+        self.sale = Sale.objects.create(
+            receipt_no="R-ARCHIVE-001",
+            cashier=self.admin,
+            status=SaleStatus.PAID,
+            subtotal=Decimal("12.00"),
+            tax=Decimal("0.00"),
+            discount=Decimal("0.00"),
+            total=Decimal("12.00"),
+            paid_total=Decimal("12.00"),
+        )
+        self.sale_item = SaleItem.objects.create(
+            sale=self.sale,
+            product=self.product,
+            qty=Decimal("1"),
+            unit_price=Decimal("12.00"),
+            line_total=Decimal("12.00"),
+        )
+        self.order = PurchaseOrder.objects.create(
+            order_no="PO-ARCHIVE-001",
+            supplier=self.supplier,
+            expected_at=timezone.localdate() + timedelta(days=1),
+            created_by=self.admin,
+        )
+        self.order_line = PurchaseOrderLine.objects.create(
+            order=self.order,
+            product=self.product,
+            qty_ordered=Decimal("2"),
+            unit_cost=Decimal("5.00"),
+        )
+        self.client.force_authenticate(self.admin)
+
+    def _result_ids(self, response):
+        records = response.data.get("results", response.data)
+        return {str(record["id"]) for record in records}
+
+    def test_product_with_history_is_archived_idempotently_without_losing_history(self):
+        url = f"/api/v1/products/{self.product.id}/"
+
+        response = self.client.delete(url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["detail"], "Product archived successfully.")
+
+        self.product.refresh_from_db()
+        self.assertFalse(self.product.is_active)
+        self.assertTrue(SaleItem.objects.filter(id=self.sale_item.id).exists())
+        self.assertTrue(
+            PurchaseOrderLine.objects.filter(id=self.order_line.id).exists()
+        )
+
+        repeated = self.client.delete(url)
+        self.assertEqual(repeated.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            repeated.data["detail"],
+            "Product archived successfully.",
+        )
+        self.product.refresh_from_db()
+        self.assertFalse(self.product.is_active)
+
+        normal_list = self.client.get("/api/v1/products/")
+        self.assertNotIn(str(self.product.id), self._result_ids(normal_list))
+        historical_list = self.client.get(
+            "/api/v1/products/",
+            {"include_inactive": "true"},
+        )
+        self.assertIn(str(self.product.id), self._result_ids(historical_list))
+
+        report = self.client.get(
+            "/api/v1/reports/sales",
+            {
+                "output": "csv",
+                "product_id": str(self.product.id),
+            },
+        )
+        self.assertEqual(report.status_code, status.HTTP_200_OK)
+        self.assertIn(self.product.sku, report.content.decode("utf-8"))
+
+    def test_archived_product_cannot_be_used_for_new_sale_or_purchase_order(self):
+        self.client.delete(f"/api/v1/products/{self.product.id}/")
+        self.product.refresh_from_db()
+
+        with self.assertRaises(exceptions.ValidationError):
+            _normalize_sale_items(
+                [{"product_id": self.product.id, "qty": Decimal("1")}]
+            )
+        with self.assertRaises(exceptions.ValidationError):
+            create_purchase_order(
+                supplier=self.supplier,
+                lines_data=[
+                    {
+                        "product": self.product,
+                        "qty_ordered": Decimal("1"),
+                        "unit_cost": Decimal("5.00"),
+                    }
+                ],
+                created_by=self.admin,
+                expected_at=timezone.localdate() + timedelta(days=2),
+            )
+
+    def test_supplier_with_purchase_order_is_archived_idempotently_and_history_remains(self):
+        url = f"/api/v1/suppliers/{self.supplier.id}/"
+
+        response = self.client.delete(url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data["detail"],
+            "Supplier archived successfully.",
+        )
+        self.supplier.refresh_from_db()
+        self.assertFalse(self.supplier.is_active)
+
+        repeated = self.client.delete(url)
+        self.assertEqual(repeated.status_code, status.HTTP_200_OK)
+        self.supplier.refresh_from_db()
+        self.assertFalse(self.supplier.is_active)
+
+        normal_list = self.client.get("/api/v1/suppliers/")
+        self.assertNotIn(str(self.supplier.id), self._result_ids(normal_list))
+
+        order_response = self.client.get(
+            f"/api/v1/purchase-orders/{self.order.id}"
+        )
+        self.assertEqual(order_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            order_response.data["supplier_name"],
+            self.supplier.name,
+        )
+
+        with self.assertRaises(exceptions.ValidationError):
+            create_purchase_order(
+                supplier=self.supplier,
+                lines_data=[
+                    {
+                        "product": self.product,
+                        "qty_ordered": Decimal("1"),
+                        "unit_cost": Decimal("5.00"),
+                    }
+                ],
+                created_by=self.admin,
+                expected_at=timezone.localdate() + timedelta(days=2),
+            )
 
 
 class ProductSKUAndValidationTests(APITestCase):

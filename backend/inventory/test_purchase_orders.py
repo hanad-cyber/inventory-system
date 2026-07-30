@@ -491,6 +491,164 @@ class PurchaseOrderReliabilityTests(APITestCase):
             Decimal("2"),
         )
 
+    def test_complete_receipt_keeps_ordered_cost_and_exposes_actual_cost(self):
+        created = self.create_order()
+        order_id = created.data["id"]
+        line_id = created.data["lines"][0]["id"]
+        self.submit_order(order_id)
+
+        response = self.receive(
+            order_id,
+            line_id,
+            "5",
+            "complete-cost-receipt",
+            unit_cost="13.00",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["status"], PurchaseOrderStatus.RECEIVED)
+        line = response.data["lines"][0]
+        self.assertEqual(line["qty_received"], "5.00")
+        self.assertEqual(line["unit_cost"], "12.50")
+        self.assertEqual(line["ordered_unit_cost"], "12.50")
+        self.assertEqual(line["item_total"], "62.50")
+        self.assertEqual(line["ordered_total"], "62.50")
+        self.assertEqual(response.data["order_total"], "62.50")
+        self.assertEqual(response.data["ordered_total"], "62.50")
+        self.assertEqual(response.data["actual_received_total"], "65.00")
+        self.assertEqual(len(response.data["receipt_history"]), 1)
+        receipt = response.data["receipt_history"][0]
+        self.assertEqual(receipt["product_sku"], self.product.sku)
+        self.assertEqual(receipt["quantity_received"], "5.00")
+        self.assertEqual(receipt["actual_unit_cost"], "13.00")
+        self.assertEqual(receipt["actual_total"], "65.00")
+        self.assertEqual(receipt["received_by_email"], self.manager.email)
+        self.assertEqual(receipt["purchase_order_id"], order_id)
+        self.assertEqual(
+            receipt["purchase_order_reference"],
+            response.data["order_no"],
+        )
+        self.assertTrue(receipt["received_at"])
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.avg_cost, Decimal("13.00"))
+        self.assertEqual(
+            InventoryBalance.objects.get(product=self.product).quantity_on_hand,
+            Decimal("5"),
+        )
+
+    def test_two_partial_receipts_at_same_cost_remain_separate(self):
+        created = self.create_order()
+        order_id = created.data["id"]
+        line_id = created.data["lines"][0]["id"]
+        self.submit_order(order_id)
+
+        first = self.receive(
+            order_id,
+            line_id,
+            "2",
+            "same-cost-receipt-1",
+        )
+        second = self.receive(
+            order_id,
+            line_id,
+            "3",
+            "same-cost-receipt-2",
+        )
+
+        self.assertEqual(first.status_code, status.HTTP_200_OK)
+        self.assertEqual(second.status_code, status.HTTP_200_OK)
+        self.assertEqual(second.data["lines"][0]["qty_received"], "5.00")
+        self.assertEqual(second.data["lines"][0]["unit_cost"], "12.50")
+        self.assertEqual(len(second.data["receipt_history"]), 2)
+        self.assertEqual(
+            [row["quantity_received"] for row in second.data["receipt_history"]],
+            ["2.00", "3.00"],
+        )
+        self.assertEqual(
+            [row["actual_unit_cost"] for row in second.data["receipt_history"]],
+            ["12.50", "12.50"],
+        )
+        self.assertEqual(second.data["actual_received_total"], "62.50")
+        self.assertEqual(
+            StockTransaction.objects.filter(
+                reference_id=order_id,
+                product=self.product,
+                type=StockTransactionType.PURCHASE,
+            ).count(),
+            2,
+        )
+        self.assertEqual(
+            InventoryBalance.objects.get(product=self.product).quantity_on_hand,
+            Decimal("5"),
+        )
+
+    def test_partial_receipts_at_different_costs_preserve_order_and_average(self):
+        created = self.create_order(
+            lines=[
+                {
+                    "product_id": str(self.product.id),
+                    "qty_ordered": "10",
+                    "unit_cost": "700.00",
+                }
+            ]
+        )
+        order_id = created.data["id"]
+        line_id = created.data["lines"][0]["id"]
+        self.submit_order(order_id)
+
+        first = self.receive(
+            order_id,
+            line_id,
+            "6",
+            "different-cost-receipt-1",
+            unit_cost="700.00",
+        )
+        second = self.receive(
+            order_id,
+            line_id,
+            "4",
+            "different-cost-receipt-2",
+            unit_cost="720.00",
+        )
+
+        self.assertEqual(first.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            first.data["status"],
+            PurchaseOrderStatus.PARTIALLY_RECEIVED,
+        )
+        self.assertEqual(second.status_code, status.HTTP_200_OK)
+        self.assertEqual(second.data["status"], PurchaseOrderStatus.RECEIVED)
+        line = second.data["lines"][0]
+        self.assertEqual(line["qty_received"], "10.00")
+        self.assertEqual(Decimal(str(line["remaining_qty"])), Decimal("0"))
+        self.assertEqual(line["unit_cost"], "700.00")
+        self.assertEqual(line["ordered_unit_cost"], "700.00")
+        self.assertEqual(line["ordered_total"], "7000.00")
+        self.assertEqual(second.data["ordered_total"], "7000.00")
+        self.assertEqual(second.data["actual_received_total"], "7080.00")
+        self.assertEqual(
+            [
+                (
+                    row["quantity_received"],
+                    row["actual_unit_cost"],
+                    row["actual_total"],
+                )
+                for row in second.data["receipt_history"]
+            ],
+            [
+                ("6.00", "700.00", "4200.00"),
+                ("4.00", "720.00", "2880.00"),
+            ],
+        )
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.avg_cost, Decimal("708.00"))
+        self.assertEqual(
+            InventoryBalance.objects.get(product=self.product).quantity_on_hand,
+            Decimal("10"),
+        )
+
     def test_duplicate_receipt_submission_is_idempotent(self):
         created = self.create_order()
         order_id = created.data["id"]

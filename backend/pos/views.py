@@ -66,7 +66,6 @@ class SaleCreateView(APIView):
             cashier=request.user,
             items_data=serializer.validated_data["items"],
             payments_data=serializer.validated_data["payments"],
-            tax=serializer.validated_data.get("tax", 0),
             discount=serializer.validated_data.get("discount", 0),
             discount_approval_id=serializer.validated_data.get("discount_approval_id"),
             idempotency_key=idempotency_key or None,
@@ -102,7 +101,6 @@ class DiscountApprovalCreateView(APIView):
             cashier=request.user,
             approved_by=manager,
             items_data=data["items"],
-            tax=data.get("tax", 0),
             discount=data["discount"],
             reason=data["reason"],
         )

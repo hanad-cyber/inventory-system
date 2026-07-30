@@ -1,3 +1,4 @@
+from collections import defaultdict
 from decimal import Decimal
 
 from rest_framework import serializers
@@ -11,6 +12,7 @@ from inventory.models import (
     StockTakeLine,
     StockTakeSession,
     StockTransaction,
+    StockTransactionType,
 )
 
 
@@ -106,6 +108,13 @@ class PurchaseOrderLineSerializer(serializers.ModelSerializer):
     product_sku = serializers.CharField(source="product.sku", read_only=True)
     remaining_qty = serializers.SerializerMethodField()
     item_total = serializers.SerializerMethodField()
+    ordered_unit_cost = serializers.DecimalField(
+        source="unit_cost",
+        max_digits=12,
+        decimal_places=2,
+        read_only=True,
+    )
+    ordered_total = serializers.SerializerMethodField()
 
     class Meta:
         model = PurchaseOrderLine
@@ -119,6 +128,8 @@ class PurchaseOrderLineSerializer(serializers.ModelSerializer):
             "remaining_qty",
             "unit_cost",
             "item_total",
+            "ordered_unit_cost",
+            "ordered_total",
             "created_at",
             "updated_at",
         )
@@ -128,6 +139,89 @@ class PurchaseOrderLineSerializer(serializers.ModelSerializer):
 
     def get_item_total(self, obj):
         return f"{obj.qty_ordered * obj.unit_cost:.2f}"
+
+    def get_ordered_total(self, obj):
+        return self.get_item_total(obj)
+
+
+class PurchaseOrderReceiptHistorySerializer(serializers.ModelSerializer):
+    product_name = serializers.CharField(source="product.name", read_only=True)
+    product_sku = serializers.CharField(source="product.sku", read_only=True)
+    quantity_received = serializers.DecimalField(
+        source="qty_delta",
+        max_digits=14,
+        decimal_places=2,
+        read_only=True,
+    )
+    actual_unit_cost = serializers.DecimalField(
+        source="unit_cost",
+        max_digits=12,
+        decimal_places=2,
+        read_only=True,
+        allow_null=True,
+    )
+    actual_total = serializers.SerializerMethodField()
+    received_at = serializers.DateTimeField(source="created_at", read_only=True)
+    received_by = serializers.UUIDField(source="performed_by_id", read_only=True)
+    received_by_email = serializers.EmailField(
+        source="performed_by.email",
+        read_only=True,
+    )
+    purchase_order_id = serializers.UUIDField(
+        source="reference_id",
+        read_only=True,
+    )
+    purchase_order_reference = serializers.SerializerMethodField()
+
+    class Meta:
+        model = StockTransaction
+        fields = (
+            "id",
+            "product",
+            "product_name",
+            "product_sku",
+            "quantity_received",
+            "actual_unit_cost",
+            "actual_total",
+            "received_at",
+            "received_by",
+            "received_by_email",
+            "purchase_order_id",
+            "purchase_order_reference",
+        )
+
+    def get_actual_total(self, obj):
+        if obj.unit_cost is None:
+            return None
+        return f"{obj.qty_delta * obj.unit_cost:.2f}"
+
+    def get_purchase_order_reference(self, obj):
+        return self.context.get("purchase_order_no", str(obj.reference_id))
+
+
+class PurchaseOrderListSerializer(serializers.ListSerializer):
+    def to_representation(self, data):
+        orders = list(data.all() if hasattr(data, "all") else data)
+        order_ids = [order.id for order in orders]
+        transactions_by_order = defaultdict(list)
+        if order_ids:
+            transactions = (
+                StockTransaction.objects.filter(
+                    type=StockTransactionType.PURCHASE,
+                    reference_type="purchase_order",
+                    reference_id__in=order_ids,
+                    qty_delta__gt=0,
+                )
+                .select_related("product", "performed_by")
+                .order_by("created_at", "id")
+            )
+            for transaction in transactions:
+                transactions_by_order[transaction.reference_id].append(
+                    transaction
+                )
+        for order in orders:
+            order._receipt_transactions_cache = transactions_by_order[order.id]
+        return super().to_representation(orders)
 
 
 class PurchaseOrderSerializer(serializers.ModelSerializer):
@@ -139,9 +233,13 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
     total_quantity_ordered = serializers.SerializerMethodField()
     total_quantity_received = serializers.SerializerMethodField()
     order_total = serializers.SerializerMethodField()
+    ordered_total = serializers.SerializerMethodField()
+    actual_received_total = serializers.SerializerMethodField()
+    receipt_history = serializers.SerializerMethodField()
 
     class Meta:
         model = PurchaseOrder
+        list_serializer_class = PurchaseOrderListSerializer
         fields = (
             "id",
             "order_no",
@@ -165,6 +263,9 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             "total_quantity_ordered",
             "total_quantity_received",
             "order_total",
+            "ordered_total",
+            "actual_received_total",
+            "receipt_history",
         )
 
     def get_created_by_email(self, obj):
@@ -185,6 +286,44 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             Decimal("0"),
         )
         return f"{total:.2f}"
+
+    def get_ordered_total(self, obj):
+        return self.get_order_total(obj)
+
+    def _receipt_transactions(self, obj):
+        cached = getattr(obj, "_receipt_transactions_cache", None)
+        if cached is not None:
+            return cached
+        cached = list(
+            StockTransaction.objects.filter(
+                type=StockTransactionType.PURCHASE,
+                reference_type="purchase_order",
+                reference_id=obj.id,
+                qty_delta__gt=0,
+            )
+            .select_related("product", "performed_by")
+            .order_by("created_at", "id")
+        )
+        obj._receipt_transactions_cache = cached
+        return cached
+
+    def get_actual_received_total(self, obj):
+        total = sum(
+            (
+                transaction.qty_delta * transaction.unit_cost
+                for transaction in self._receipt_transactions(obj)
+                if transaction.unit_cost is not None
+            ),
+            Decimal("0"),
+        )
+        return f"{total:.2f}"
+
+    def get_receipt_history(self, obj):
+        return PurchaseOrderReceiptHistorySerializer(
+            self._receipt_transactions(obj),
+            many=True,
+            context={"purchase_order_no": obj.order_no},
+        ).data
 
 
 class PurchaseOrderLineInputSerializer(serializers.Serializer):

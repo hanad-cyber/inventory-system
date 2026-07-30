@@ -484,10 +484,9 @@ def receive_purchase_order(
                 {"detail": "Unit Cost must be greater than zero."}
             )
         line.qty_received += qty
-        # ── FIX: Update line unit_cost with actual received cost for accurate reporting ──
-        # This ensures PO line shows the true cost even after partial receipts with different prices
-        line.unit_cost = unit_cost
-        line.save(update_fields=["qty_received", "unit_cost", "updated_at"])
+        # Keep the ordered unit cost unchanged. The stock transaction stores
+        # this delivery's actual cost.
+        line.save(update_fields=["qty_received", "updated_at"])
 
         apply_stock_movement(
             product=line.product,
