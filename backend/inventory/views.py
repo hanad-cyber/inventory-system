@@ -1,4 +1,4 @@
-from django.db.models import Q
+from django.db.models import Count, Q
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -37,11 +37,12 @@ def _paginate(request, queryset, default_page_size=50, max_page_size=200):
     }
 
 from accounts.permissions import RequireMethodPermission, RequirePermission
-from catalog.models import Supplier
 from inventory.models import (
     AdjustmentRequest,
     AuditEvent,
     PurchaseOrder,
+    PurchaseOrderLine,
+    PurchaseOrderStatus,
     StockTakeLine,
     StockTakeSession,
     StockTransaction,
@@ -53,6 +54,7 @@ from inventory.serializers import (
     AdjustmentReviewSerializer,
     IssueSerializer,
     PurchaseOrderCreateSerializer,
+    PurchaseOrderCancelSerializer,
     PurchaseOrderReceiveSerializer,
     PurchaseOrderSerializer,
     PurchaseSerializer,
@@ -70,11 +72,14 @@ from inventory.services import (
     create_adjustment_request,
     create_purchase_order,
     create_stock_take_session,
+    delete_purchase_order,
+    delete_purchase_order_line,
     delete_stock_take_line,
     get_product_or_404,
     receive_purchase_order,
     reject_adjustment_request,
     submit_purchase_order,
+    update_purchase_order,
     upsert_stock_take_line,
 )
 
@@ -87,7 +92,11 @@ def _stock_take_queryset():
 
 
 def _purchase_order_queryset():
-    return PurchaseOrder.objects.select_related("supplier", "created_by").prefetch_related(
+    return PurchaseOrder.objects.select_related(
+        "supplier",
+        "created_by",
+        "cancelled_by",
+    ).prefetch_related(
         "lines__product",
     )
 
@@ -238,8 +247,10 @@ class PurchaseOrderCollectionView(APIView):
 
     def get(self, request):
         queryset = _purchase_order_queryset()
-        status_filter = request.query_params.get("status")
-        if status_filter:
+        status_filter = request.query_params.get("status", "active")
+        if status_filter == "active":
+            queryset = queryset.exclude(status=PurchaseOrderStatus.CANCELLED)
+        elif status_filter and status_filter != "all":
             queryset = queryset.filter(status=status_filter)
 
         query = request.query_params.get("q", "").strip()
@@ -253,12 +264,27 @@ class PurchaseOrderCollectionView(APIView):
 
         paged = _paginate(request, queryset, default_page_size=50)
         serializer = PurchaseOrderSerializer(paged["results_qs"], many=True)
+        summary = PurchaseOrder.objects.aggregate(
+            all=Count("id"),
+            cancelled=Count(
+                "id",
+                filter=Q(status=PurchaseOrderStatus.CANCELLED),
+            ),
+            draft=Count("id", filter=Q(status=PurchaseOrderStatus.DRAFT)),
+            ordered=Count("id", filter=Q(status=PurchaseOrderStatus.ORDERED)),
+            partially_received=Count(
+                "id",
+                filter=Q(status=PurchaseOrderStatus.PARTIALLY_RECEIVED),
+            ),
+            received=Count("id", filter=Q(status=PurchaseOrderStatus.RECEIVED)),
+        )
         return Response({
             "count": paged["count"],
             "page": paged["page"],
             "page_size": paged["page_size"],
             "total_pages": paged["total_pages"],
             "results": serializer.data,
+            "summary": summary,
         })
 
     def post(self, request):
@@ -266,10 +292,10 @@ class PurchaseOrderCollectionView(APIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        supplier = get_object_or_404(Supplier, id=data["supplier_id"])
+        supplier = data["supplier_id"]
         lines_data = []
         for line in data["lines"]:
-            product = get_product_or_404(line["product_id"])
+            product = line["product_id"]
             lines_data.append(
                 {
                     "product": product,
@@ -280,7 +306,7 @@ class PurchaseOrderCollectionView(APIView):
 
         order = create_purchase_order(
             supplier=supplier,
-            expected_at=data.get("expected_at"),
+            expected_at=data["expected_at"],
             notes=data.get("notes", ""),
             lines_data=lines_data,
             created_by=request.user,
@@ -290,12 +316,44 @@ class PurchaseOrderCollectionView(APIView):
 
 
 class PurchaseOrderDetailView(APIView):
-    permission_classes = [RequirePermission]
-    required_permission = "view_inventory"
+    permission_classes = [RequireMethodPermission]
+    read_permission = "view_inventory"
+    write_permission = "manage_inventory"
 
     def get(self, request, order_id):
         order = get_object_or_404(_purchase_order_queryset(), id=order_id)
         return Response(PurchaseOrderSerializer(order).data)
+
+    def put(self, request, order_id):
+        serializer = PurchaseOrderCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        order = get_object_or_404(PurchaseOrder, id=order_id)
+        update_purchase_order(
+            order=order,
+            supplier=data["supplier_id"],
+            expected_at=data["expected_at"],
+            notes=data.get("notes", ""),
+            lines_data=[
+                {
+                    "product": line["product_id"],
+                    "qty_ordered": line["qty_ordered"],
+                    "unit_cost": line["unit_cost"],
+                }
+                for line in data["lines"]
+            ],
+            updated_by=request.user,
+        )
+        order = get_object_or_404(_purchase_order_queryset(), id=order_id)
+        return Response(PurchaseOrderSerializer(order).data)
+
+    def patch(self, request, order_id):
+        return self.put(request, order_id)
+
+    def delete(self, request, order_id):
+        order = get_object_or_404(PurchaseOrder, id=order_id)
+        delete_purchase_order(order=order, deleted_by=request.user)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class PurchaseOrderSubmitView(APIView):
@@ -314,8 +372,14 @@ class PurchaseOrderCancelView(APIView):
     required_permission = "manage_inventory"
 
     def post(self, request, order_id):
+        serializer = PurchaseOrderCancelSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
         order = get_object_or_404(PurchaseOrder, id=order_id)
-        cancel_purchase_order(order=order, cancelled_by=request.user)
+        cancel_purchase_order(
+            order=order,
+            cancelled_by=request.user,
+            reason=serializer.validated_data["reason"],
+        )
         order = get_object_or_404(_purchase_order_queryset(), id=order_id)
         return Response(PurchaseOrderSerializer(order).data)
 
@@ -332,6 +396,23 @@ class PurchaseOrderReceiveView(APIView):
             order=order,
             receipt_lines=serializer.validated_data["lines"],
             received_by=request.user,
+            idempotency_key=serializer.validated_data["idempotency_key"],
+        )
+        order = get_object_or_404(_purchase_order_queryset(), id=order_id)
+        return Response(PurchaseOrderSerializer(order).data)
+
+
+class PurchaseOrderLineDeleteView(APIView):
+    permission_classes = [RequirePermission]
+    required_permission = "manage_inventory"
+
+    def delete(self, request, order_id, line_id):
+        order = get_object_or_404(PurchaseOrder, id=order_id)
+        line = get_object_or_404(PurchaseOrderLine, id=line_id, order=order)
+        delete_purchase_order_line(
+            order=order,
+            line=line,
+            deleted_by=request.user,
         )
         order = get_object_or_404(_purchase_order_queryset(), id=order_id)
         return Response(PurchaseOrderSerializer(order).data)

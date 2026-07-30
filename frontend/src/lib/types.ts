@@ -21,6 +21,7 @@ export type Supplier = {
   phone: string;
   email: string;
   address: string;
+  is_active?: boolean;
 };
 
 // Accounts
@@ -118,6 +119,7 @@ export type PurchaseOrderLine = {
   qty_received: string;
   remaining_qty: string;
   unit_cost: string;
+  item_total: string;
 };
 
 export type PurchaseOrder = {
@@ -132,9 +134,17 @@ export type PurchaseOrder = {
   created_by_email?: string | null;
   submitted_at?: string | null;
   received_at?: string | null;
+  cancelled_at?: string | null;
+  cancelled_by?: string | null;
+  cancelled_by_email?: string | null;
+  cancellation_reason?: string;
   created_at: string;
   updated_at: string;
   lines: PurchaseOrderLine[];
+  item_count: number;
+  total_quantity_ordered: string;
+  total_quantity_received: string;
+  order_total: string;
 };
 
 export type PaginatedResponse<T> = {

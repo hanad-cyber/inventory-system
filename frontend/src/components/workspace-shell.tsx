@@ -28,7 +28,6 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Card, useToast } from "@/components/ui";
-import { GlobalDatePicker } from "@/components/global-date-picker";
 import { useTheme } from "@/contexts/theme-context";
 
 type NavLink = {
@@ -708,7 +707,6 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
             </div>
 
             <div className="flex items-center gap-2">
-              {userRole !== "cashier" && <GlobalDatePicker />}
               <button
                 type="button"
                 className="flex-shrink-0 rounded-[var(--radius-md)] p-2 transition-colors"

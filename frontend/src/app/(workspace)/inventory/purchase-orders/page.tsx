@@ -27,17 +27,21 @@ import {
 import clsx from "clsx";
 import {
   CheckCircle2,
+  CircleHelp,
   Clock,
+  Eye,
   FileText,
   PackagePlus,
+  Pencil,
   RefreshCw,
   Search,
   Send,
+  Trash2,
   Truck,
   X,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDebounce } from "@/lib/use-debounce";
 
 type OrderLineDraft = {
@@ -49,7 +53,8 @@ type OrderLineDraft = {
 type ReceiveDraft = Record<string, { qty_received: string; unit_cost: string }>;
 
 const statusOptions = [
-  { value: "", label: "All statuses" },
+  { value: "active", label: "Active orders" },
+  { value: "all", label: "All orders" },
   { value: "draft", label: "Draft" },
   { value: "ordered", label: "Ordered" },
   { value: "partially_received", label: "Partially received" },
@@ -109,9 +114,68 @@ function formatOrderLine(line: PurchaseOrderLine) {
 }
 
 function formatShortDate(value?: string | null) {
-  if (!value) return " - ";
-  return new Date(value).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  if (!value) return "Not set";
+  const date = new Date(`${value.slice(0, 10)}T00:00:00`);
+  const day = String(date.getDate()).padStart(2, "0");
+  const month = date.toLocaleDateString("en-US", { month: "short" });
+  return `${day} ${month} ${date.getFullYear()}`;
 }
+
+function formatDateTime(value?: string | null) {
+  if (!value) return "Not set";
+  const date = new Date(value);
+  return `${formatShortDate(value)}, ${date.toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+  })}`;
+}
+
+function localToday(): string {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function isPositiveWholeNumber(value: string): boolean {
+  const quantity = Number(value);
+  return /^\d+$/.test(value) && Number.isSafeInteger(quantity) && quantity > 0;
+}
+
+function moneyToCents(value: string): number | null {
+  if (!/^\d+(?:\.\d{1,2})?$/.test(value)) return null;
+  const [whole, fraction = ""] = value.split(".");
+  const cents = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+  return Number.isSafeInteger(cents) ? cents : null;
+}
+
+function formatCents(value: number): string {
+  const whole = Math.trunc(value / 100);
+  const fraction = String(value % 100).padStart(2, "0");
+  return `$${whole.toLocaleString("en-US")}.${fraction}`;
+}
+
+function lineTotalCents(line: OrderLineDraft): number {
+  const cents = moneyToCents(line.unit_cost);
+  return cents && isPositiveWholeNumber(line.qty_ordered)
+    ? Number(line.qty_ordered) * cents
+    : 0;
+}
+
+type FormErrors = Partial<Record<
+  "supplier" | "expected_at" | "product" | "quantity" | "unit_cost" | "lines" | "notes",
+  string
+>>;
+
+type OrderSummary = {
+  all: number;
+  cancelled: number;
+  draft: number;
+  ordered: number;
+  partially_received: number;
+  received: number;
+};
 
 function getDeliveryTiming(order: PurchaseOrder) {
   if (!order.expected_at) {
@@ -149,21 +213,46 @@ export default function PurchaseOrdersPage() {
   const [saving, setSaving] = useState(false);
   const [query, setQuery] = useState("");
   const debouncedQuery = useDebounce(query, 300);
-  const [statusFilter, setStatusFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("active");
+  const [orderSummary, setOrderSummary] = useState<OrderSummary>({
+    all: 0,
+    cancelled: 0,
+    draft: 0,
+    ordered: 0,
+    partially_received: 0,
+    received: 0,
+  });
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [editingOrder, setEditingOrder] = useState<PurchaseOrder | null>(null);
   const [supplierId, setSupplierId] = useState("");
   const [expectedAt, setExpectedAt] = useState("");
   const [notes, setNotes] = useState("");
   const [draftLine, setDraftLine] = useState<OrderLineDraft>({
     product_id: "",
-    qty_ordered: "1",
-    unit_cost: "0",
+    qty_ordered: "",
+    unit_cost: "",
   });
   const [lines, setLines] = useState<OrderLineDraft[]>([]);
+  const [formErrors, setFormErrors] = useState<FormErrors>({});
+  const supplierRef = useRef<HTMLSelectElement>(null);
+  const expectedDateRef = useRef<HTMLInputElement>(null);
+  const productRef = useRef<HTMLSelectElement>(null);
+  const quantityRef = useRef<HTMLInputElement>(null);
+  const unitCostRef = useRef<HTMLInputElement>(null);
 
   const [receiveOrder, setReceiveOrder] = useState<PurchaseOrder | null>(null);
   const [receiveDraft, setReceiveDraft] = useState<ReceiveDraft>({});
+  const [receiveErrors, setReceiveErrors] = useState<Record<string, string>>({});
+  const [receiptKey, setReceiptKey] = useState("");
+  const [viewOrder, setViewOrder] = useState<PurchaseOrder | null>(null);
+  const [cancelOrder, setCancelOrder] = useState<PurchaseOrder | null>(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [deleteOrderTarget, setDeleteOrderTarget] = useState<PurchaseOrder | null>(null);
+  const [removeLineTarget, setRemoveLineTarget] = useState<{
+    order: PurchaseOrder;
+    line: PurchaseOrderLine;
+  } | null>(null);
 
   const loadOrders = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -175,6 +264,9 @@ export default function PurchaseOrdersPage() {
         pageSize: 100,
       });
       setOrders(Array.isArray(data) ? data : data.results ?? []);
+      if (!Array.isArray(data) && data.summary) {
+        setOrderSummary(data.summary);
+      }
     } catch (err) {
       addToast("error", getErrorMessage(err));
     } finally {
@@ -194,14 +286,14 @@ export default function PurchaseOrdersPage() {
           apiRequest<Supplier[] | { results: Supplier[] }>("/suppliers?page_size=200"),
           apiRequest<Product[] | { results: Product[] }>("/products?page_size=200"),
         ]);
-        const supplierRows = Array.isArray(supplierData) ? supplierData : supplierData.results ?? [];
+        const supplierRows = (Array.isArray(supplierData) ? supplierData : supplierData.results ?? []).filter(
+          (supplier) => supplier.is_active !== false,
+        );
         const productRows = (Array.isArray(productData) ? productData : productData.results ?? []).filter(
           (product) => product.is_active,
         );
         setSuppliers(supplierRows);
         setProducts(productRows);
-        setSupplierId((prev) => prev || supplierRows[0]?.id || "");
-        setDraftLine((prev) => ({ ...prev, product_id: prev.product_id || productRows[0]?.id || "" }));
       } catch (err) {
         addToast("error", getErrorMessage(err));
       }
@@ -210,14 +302,15 @@ export default function PurchaseOrdersPage() {
     void loadOptions();
   }, [addToast]);
 
-  // Stats
   const stats = useMemo(() => {
-    const draft = orders.filter(o => o.status === "draft").length;
-    const ordered = orders.filter(o => o.status === "ordered").length;
-    const partial = orders.filter(o => o.status === "partially_received").length;
-    const received = orders.filter(o => o.status === "received").length;
-    return { total: orders.length, draft, active: ordered + partial, received };
-  }, [orders]);
+    return {
+      all: orderSummary.all,
+      cancelled: orderSummary.cancelled,
+      draft: orderSummary.draft,
+      active: orderSummary.ordered + orderSummary.partially_received,
+      received: orderSummary.received,
+    };
+  }, [orderSummary]);
 
   const productOptions = useMemo(
     () => products.map((product) => ({ value: product.id, label: `${product.sku} - ${product.name}` })),
@@ -228,43 +321,142 @@ export default function PurchaseOrdersPage() {
     [suppliers],
   );
 
+  const draftLineIsValid =
+    Boolean(draftLine.product_id) &&
+    isPositiveWholeNumber(draftLine.qty_ordered) &&
+    (moneyToCents(draftLine.unit_cost) ?? 0) > 0 &&
+    !lines.some((line) => line.product_id === draftLine.product_id);
+
+  const orderIsReady =
+    Boolean(supplierId) &&
+    Boolean(expectedAt) &&
+    expectedAt >= localToday() &&
+    lines.length > 0;
+
+  const receiveIsReady =
+    Boolean(receiveOrder) &&
+    Object.entries(receiveDraft).some(([lineId, value]) => {
+      if (!value.qty_received) return false;
+      const line = receiveOrder?.lines.find((entry) => entry.id === lineId);
+      return (
+        isPositiveWholeNumber(value.qty_received) &&
+        (!line || Number(value.qty_received) <= Math.trunc(remainingQty(line))) &&
+        (moneyToCents(value.unit_cost) ?? 0) > 0
+      );
+    });
+
   function addDraftLine() {
-    if (!draftLine.product_id || Number(draftLine.qty_ordered) <= 0 || Number(draftLine.unit_cost) < 0) {
-      addToast("error", "Choose a product, quantity, and valid unit cost.");
-      return;
+    const errors: FormErrors = {};
+    if (!draftLine.product_id) errors.product = "Select a product.";
+    if (!isPositiveWholeNumber(draftLine.qty_ordered)) {
+      errors.quantity = "Quantity must be a whole number greater than zero.";
+    }
+    if ((moneyToCents(draftLine.unit_cost) ?? 0) <= 0) {
+      errors.unit_cost = "Unit Cost must be greater than zero.";
     }
     if (lines.some((line) => line.product_id === draftLine.product_id)) {
-      addToast("error", "This product is already on the purchase order.");
+      errors.product = "This product is already in the order.";
+    }
+    setFormErrors((current) => ({ ...current, ...errors }));
+    if (Object.keys(errors).length > 0) {
+      if (errors.product) productRef.current?.focus();
+      else if (errors.quantity) quantityRef.current?.focus();
+      else unitCostRef.current?.focus();
       return;
     }
-    setLines((prev) => [...prev, draftLine]);
+
+    setLines((prev) => [...prev, { ...draftLine }]);
     setDraftLine({
-      product_id: products[0]?.id || "",
-      qty_ordered: "1",
-      unit_cost: "0",
+      product_id: "",
+      qty_ordered: "",
+      unit_cost: "",
     });
+    setFormErrors((current) => ({
+      ...current,
+      product: "",
+      quantity: "",
+      unit_cost: "",
+      lines: "",
+    }));
   }
 
-  async function createOrder(event?: { preventDefault: () => void }) {
+  function openCreateOrder() {
+    setEditingOrder(null);
+    setSupplierId("");
+    setExpectedAt("");
+    setNotes("");
+    setLines([]);
+    setDraftLine({ product_id: "", qty_ordered: "", unit_cost: "" });
+    setFormErrors({});
+    setCreateOpen(true);
+  }
+
+  function openEditOrder(order: PurchaseOrder) {
+    if (order.status !== "draft") return;
+    setEditingOrder(order);
+    setSupplierId(order.supplier);
+    setExpectedAt(order.expected_at?.slice(0, 10) ?? "");
+    setNotes(order.notes ?? "");
+    setLines(
+      order.lines.map((line) => ({
+        product_id: line.product,
+        qty_ordered: String(Number(line.qty_ordered)),
+        unit_cost: line.unit_cost,
+      })),
+    );
+    setDraftLine({ product_id: "", qty_ordered: "", unit_cost: "" });
+    setFormErrors({});
+    setViewOrder(null);
+    setCreateOpen(true);
+  }
+
+  async function saveOrder(event?: { preventDefault: () => void }) {
     event?.preventDefault();
-    if (!supplierId || lines.length === 0) {
-      addToast("error", "Select a supplier and add at least one product line.");
+    const errors: FormErrors = {};
+    if (!supplierId) errors.supplier = "Select a supplier.";
+    if (!expectedAt) {
+      errors.expected_at = "Select an expected delivery date.";
+    } else if (expectedAt < localToday()) {
+      errors.expected_at = "Expected Date cannot be before the order date.";
+    }
+    if (lines.length === 0) {
+      errors.lines = "Add at least one product before creating the order.";
+    }
+    if (notes.length > 500) {
+      errors.notes = "Notes must be 500 characters or fewer.";
+    }
+    setFormErrors((current) => ({ ...current, ...errors }));
+    if (Object.keys(errors).length > 0) {
+      if (errors.supplier) supplierRef.current?.focus();
+      else if (errors.expected_at) expectedDateRef.current?.focus();
+      else if (errors.lines) productRef.current?.focus();
       return;
     }
 
     setSaving(true);
     try {
-      await api.createPurchaseOrder({
+      const payload = {
         supplier_id: supplierId,
         expected_at: expectedAt || undefined,
         notes,
         lines,
-      });
-      addToast("success", "Purchase order created");
+      };
+      const savedOrder = editingOrder
+        ? await api.updatePurchaseOrder(editingOrder.id, payload)
+        : await api.createPurchaseOrder(payload);
+      addToast(
+        "success",
+        editingOrder ? "Draft purchase order updated" : "Purchase order created",
+      );
       setCreateOpen(false);
+      setEditingOrder(null);
+      setViewOrder((current) => current?.id === savedOrder.id ? savedOrder : current);
+      setSupplierId("");
       setExpectedAt("");
       setNotes("");
       setLines([]);
+      setDraftLine({ product_id: "", qty_ordered: "", unit_cost: "" });
+      setFormErrors({});
       await loadOrders(true);
     } catch (err) {
       addToast("error", getErrorMessage(err));
@@ -292,12 +484,14 @@ export default function PurchaseOrdersPage() {
     for (const line of order.lines) {
       if (remainingQty(line) > 0) {
         draft[line.id] = {
-          qty_received: String(remainingQty(line)),
+          qty_received: "",
           unit_cost: line.unit_cost,
         };
       }
     }
     setReceiveDraft(draft);
+    setReceiveErrors({});
+    setReceiptKey(crypto.randomUUID());
     setReceiveOrder(order);
   }
 
@@ -305,23 +499,88 @@ export default function PurchaseOrdersPage() {
     event?.preventDefault();
     if (!receiveOrder) return;
 
+    const errors: Record<string, string> = {};
     const receiptLines = Object.entries(receiveDraft)
       .map(([line_id, value]) => ({
         line_id,
         qty_received: value.qty_received,
         unit_cost: value.unit_cost,
       }))
-      .filter((line) => Number(line.qty_received) > 0);
+      .filter((line) => line.qty_received !== "");
 
     if (receiptLines.length === 0) {
-      addToast("error", "Enter at least one received quantity.");
+      setReceiveErrors({ form: "Enter at least one received quantity." });
       return;
     }
 
+    for (const receipt of receiptLines) {
+      const orderLine = receiveOrder.lines.find((line) => line.id === receipt.line_id);
+      if (!isPositiveWholeNumber(receipt.qty_received)) {
+        errors[receipt.line_id] = "Received quantity must be a whole number greater than zero.";
+      } else if (orderLine && Number(receipt.qty_received) > Math.trunc(remainingQty(orderLine))) {
+        errors[receipt.line_id] = "Received quantity cannot exceed the remaining quantity.";
+      } else if ((moneyToCents(receipt.unit_cost) ?? 0) <= 0) {
+        errors[`${receipt.line_id}-cost`] = "Unit Cost must be greater than zero.";
+      }
+    }
+    setReceiveErrors(errors);
+    if (Object.keys(errors).length > 0) return;
+
     await runOrderAction(
-      () => api.receivePurchaseOrder(receiveOrder.id, { lines: receiptLines }),
+      () =>
+        api.receivePurchaseOrder(receiveOrder.id, {
+          idempotency_key: receiptKey,
+          lines: receiptLines,
+        }),
       "Received stock and updated inventory",
     );
+  }
+
+  async function confirmCancelOrder() {
+    if (!cancelOrder) return;
+    if (!cancelReason.trim()) return;
+    await runOrderAction(
+      () => api.cancelPurchaseOrder(cancelOrder.id, cancelReason.trim()),
+      "Purchase order cancelled",
+    );
+    setCancelOrder(null);
+    setCancelReason("");
+    setViewOrder(null);
+  }
+
+  async function confirmDeleteOrder() {
+    if (!deleteOrderTarget) return;
+    setSaving(true);
+    try {
+      await api.deletePurchaseOrder(deleteOrderTarget.id);
+      addToast("success", "Draft purchase order deleted");
+      setDeleteOrderTarget(null);
+      setViewOrder(null);
+      await loadOrders(true);
+    } catch (err) {
+      addToast("error", getErrorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function confirmRemoveDraftLine() {
+    if (!removeLineTarget) return;
+    setSaving(true);
+    try {
+      const updated = await api.deletePurchaseOrderLine(
+        removeLineTarget.order.id,
+        removeLineTarget.line.id,
+      );
+      setViewOrder(updated);
+      setRemoveLineTarget(null);
+      addToast("success", "Item removed from draft");
+      await loadOrders(true);
+    } catch (err) {
+      addToast("error", getErrorMessage(err));
+    } finally {
+      setSaving(false);
+    }
   }
 
   const columns: Column<PurchaseOrder>[] = [
@@ -333,7 +592,7 @@ export default function PurchaseOrdersPage() {
         <div>
           <p className="font-mono text-xs font-bold text-[var(--text-primary)]">{order.order_no}</p>
           <p className="mt-0.5 text-[10px] text-[var(--text-tertiary)] uppercase tracking-wider">
-            {new Date(order.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}
+            {formatShortDate(order.created_at)}
           </p>
         </div>
       ),
@@ -359,7 +618,7 @@ export default function PurchaseOrdersPage() {
     },
     {
       key: "items",
-      header: "Items",
+      header: "Ordered Items",
       render: (order) => (
         <div className="max-w-[300px]">
           {order.lines.slice(0, 2).map((line) => {
@@ -392,7 +651,21 @@ export default function PurchaseOrdersPage() {
               +{order.lines.length - 2} more
             </p>
           )}
+          <p className="mt-1 text-[10px] font-semibold text-[var(--text-secondary)]">
+            Received {order.total_quantity_received ?? "0"} of {order.total_quantity_ordered ?? "0"}
+          </p>
         </div>
+      ),
+    },
+    {
+      key: "order_total",
+      header: "Order Total",
+      sortable: true,
+      align: "right",
+      render: (order) => (
+        <span className="font-mono text-sm font-bold text-[var(--text-primary)]">
+          {formatCurrency(order.order_total)}
+        </span>
       ),
     },
     {
@@ -426,13 +699,33 @@ export default function PurchaseOrdersPage() {
       align: "right",
       render: (order) => (
         <div className="flex flex-wrap justify-end gap-1.5">
+          <Button
+            variant="ghost"
+            size="sm"
+            icon={<Eye size={12} />}
+            onClick={() => setViewOrder(order)}
+            disabled={saving}
+          >
+            View
+          </Button>
+          {canManageInventory && order.status === "draft" && (
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<Pencil size={12} />}
+              onClick={() => openEditOrder(order)}
+              disabled={saving}
+            >
+              Edit
+            </Button>
+          )}
           {canManageInventory && order.status === "draft" && (
             <Button
               variant="primary"
               size="sm"
               icon={<Send size={12} />}
               onClick={() => runOrderAction(() => api.submitPurchaseOrder(order.id), "Purchase order submitted")}
-              disabled={saving}
+              disabled={saving || order.lines.length === 0}
             >
               Submit
             </Button>
@@ -442,15 +735,29 @@ export default function PurchaseOrdersPage() {
               Receive
             </Button>
           )}
-          {canManageInventory && ["draft", "ordered"].includes(order.status) && (
+          {canManageInventory && order.status === "draft" && (
+            <Button
+              variant="danger"
+              size="sm"
+              icon={<Trash2 size={12} />}
+              onClick={() => setDeleteOrderTarget(order)}
+              disabled={saving}
+            >
+              Delete
+            </Button>
+          )}
+          {canManageInventory && order.status === "ordered" && (
             <Button
               variant="ghost"
               size="sm"
               icon={<X size={12} />}
-              onClick={() => runOrderAction(() => api.cancelPurchaseOrder(order.id), "Purchase order cancelled")}
+              onClick={() => {
+                setCancelOrder(order);
+                setCancelReason("");
+              }}
               disabled={saving}
             >
-              Cancel
+              Cancel Order
             </Button>
           )}
         </div>
@@ -462,16 +769,19 @@ export default function PurchaseOrdersPage() {
     <div className="space-y-5 pb-10">
       {/* Stats */}
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-        <StatCard label="Total Orders" value={stats.total} icon={<FileText size={20} />} variant="primary" />
+        <StatCard
+          label="All Orders"
+          value={stats.all}
+          icon={<FileText size={20} />}
+          variant="primary"
+          trend={`${stats.cancelled} cancelled`}
+        />
         <StatCard label="Drafts" value={stats.draft} icon={<Clock size={20} />} variant="default" trend="Awaiting submission" />
         <StatCard label="Active" value={stats.active} icon={<Truck size={20} />} variant="warning" trend="Ordered & partial" />
         <StatCard label="Received" value={stats.received} icon={<CheckCircle2 size={20} />} variant="success" trend="Fully received" />
       </div>
 
       <Card className="!p-0 overflow-hidden">
-        <div className="border-b border-[var(--border-subtle)] bg-[var(--primary-50)]/60 px-5 py-3 text-xs text-[var(--primary-800)]">
-          <span className="font-bold">Flow:</span> Create an order, receive delivered items, and inventory increases automatically. Delivery shows early, on time, late, or overdue when an expected date is set.
-        </div>
         <div className="flex flex-col gap-4 border-b border-[var(--border-subtle)] p-5 xl:flex-row xl:items-center xl:justify-between">
           <div className="grid w-full gap-3 sm:grid-cols-[minmax(0,1fr)_200px] xl:max-w-2xl">
             <Input
@@ -497,7 +807,10 @@ export default function PurchaseOrdersPage() {
               Refresh
             </Button>
             {canManageInventory ? (
-              <Button onClick={() => setCreateOpen(true)} icon={<PackagePlus size={16} />}>
+              <Button
+                onClick={openCreateOrder}
+                icon={<PackagePlus size={16} />}
+              >
                 New Order
               </Button>
             ) : (
@@ -527,138 +840,492 @@ export default function PurchaseOrdersPage() {
       {/* ── Create Modal ── */}
       <Modal
         open={createOpen}
-        onClose={() => !saving && setCreateOpen(false)}
-        title="Create Purchase Order"
-        subtitle="Plan supplier stock before receiving it into inventory."
+        onClose={() => {
+          if (!saving) {
+            setCreateOpen(false);
+            setEditingOrder(null);
+          }
+        }}
+        title={editingOrder ? `Edit ${editingOrder.order_no}` : "Create Purchase Order"}
+        subtitle="Order products from a supplier."
         size="lg"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setCreateOpen(false)} disabled={saving}>
+            <Button
+              variant="ghost"
+              onClick={() => {
+                setCreateOpen(false);
+                setEditingOrder(null);
+              }}
+              disabled={saving}
+            >
               Cancel
             </Button>
-            <Button variant="primary" onClick={createOrder} loading={saving} disabled={!supplierId || lines.length === 0}>
-              Create Order
+            <Button
+              variant="primary"
+              onClick={saveOrder}
+              loading={saving}
+              disabled={!orderIsReady}
+            >
+              {editingOrder ? "Update Order" : "Create Order"}
             </Button>
           </>
         }
       >
-        <form className="space-y-5" onSubmit={createOrder}>
+        <form className="space-y-5" onSubmit={saveOrder}>
           <div className="grid gap-4 sm:grid-cols-2">
             <Select
+              ref={supplierRef}
+              id="purchase-order-supplier"
               label="Supplier"
               placeholder="Choose supplier"
               value={supplierId}
-              onChange={(event) => setSupplierId(event.target.value)}
+              onChange={(event) => {
+                setSupplierId(event.target.value);
+                setFormErrors((current) => ({ ...current, supplier: "" }));
+              }}
               options={supplierOptions}
               required
+              error={formErrors.supplier}
             />
             <Input
+              ref={expectedDateRef}
+              id="purchase-order-expected-date"
               label="Expected Date"
               type="date"
+              min={localToday()}
               value={expectedAt}
-              onChange={(event) => setExpectedAt(event.target.value)}
+              onChange={(event) => {
+                setExpectedAt(event.target.value);
+                setFormErrors((current) => ({ ...current, expected_at: "" }));
+              }}
+              required
+              error={formErrors.expected_at}
             />
           </div>
 
-          <Input label="Notes" value={notes} onChange={(event) => setNotes(event.target.value)} />
+          <Input
+            id="purchase-order-notes"
+            label="Notes (optional)"
+            placeholder="Optional delivery details"
+            value={notes}
+            maxLength={500}
+            onChange={(event) => {
+              setNotes(event.target.value);
+              setFormErrors((current) => ({ ...current, notes: "" }));
+            }}
+            error={formErrors.notes}
+          />
 
           <div className="rounded-xl border border-[var(--border-subtle)] p-4">
-            <p className="text-xs font-bold uppercase tracking-wider text-[var(--text-tertiary)] mb-3">Order Lines</p>
+            <p className="text-xs font-bold uppercase tracking-wider text-[var(--text-tertiary)] mb-3">Items</p>
             <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_120px_140px_auto] lg:items-end">
               <Select
+                ref={productRef}
+                id="purchase-order-product"
                 label="Product"
+                placeholder="Choose product"
                 value={draftLine.product_id}
-                onChange={(event) => setDraftLine((prev) => ({ ...prev, product_id: event.target.value }))}
+                onChange={(event) => {
+                  setDraftLine((prev) => ({ ...prev, product_id: event.target.value }));
+                  setFormErrors((current) => ({ ...current, product: "" }));
+                }}
                 options={productOptions}
+                error={formErrors.product}
               />
               <Input
-                label="Qty"
+                ref={quantityRef}
+                id="purchase-order-quantity"
+                label="Quantity"
                 type="text"
-                min="0.01"
-                step="0.01"
+                min="1"
+                step="1"
                 value={draftLine.qty_ordered}
-                inputMode="decimal"
-                onChange={(event) =>
+                inputMode="numeric"
+                onChange={(event) => {
                   setDraftLine((prev) => ({
                     ...prev,
-                    qty_ordered: sanitizeNumericInput(event.target.value, { allowDecimal: true }),
-                  }))
-                }
+                    qty_ordered: sanitizeNumericInput(event.target.value, { allowDecimal: false }),
+                  }));
+                  setFormErrors((current) => ({ ...current, quantity: "" }));
+                }}
+                error={formErrors.quantity}
               />
-              <Input
-                label="Unit Cost ($)"
-                type="text"
-                min="0"
-                step="0.01"
-                value={draftLine.unit_cost}
-                inputMode="decimal"
-                onChange={(event) =>
-                  setDraftLine((prev) => ({
-                    ...prev,
-                    unit_cost: sanitizeNumericInput(event.target.value, { allowDecimal: true }),
-                  }))
-                }
-              />
-              <Button type="button" variant="secondary" onClick={addDraftLine}>
-                Add Line
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="purchase-order-unit-cost"
+                  className="flex items-center gap-1.5 text-sm font-medium text-[var(--text-primary)]"
+                >
+                  Unit Cost ($)
+                  <span
+                    title="Price paid to the supplier for one item."
+                    aria-label="Price paid to the supplier for one item."
+                    className="text-[var(--text-tertiary)]"
+                  >
+                    <CircleHelp size={14} />
+                  </span>
+                </label>
+                <Input
+                  ref={unitCostRef}
+                  id="purchase-order-unit-cost"
+                  type="text"
+                  min="0.01"
+                  step="0.01"
+                  value={draftLine.unit_cost}
+                  inputMode="decimal"
+                  onChange={(event) => {
+                    const next = sanitizeNumericInput(event.target.value, { allowDecimal: true });
+                    const [whole, fraction] = next.split(".");
+                    setDraftLine((prev) => ({
+                      ...prev,
+                      unit_cost:
+                        fraction === undefined
+                          ? whole
+                          : `${whole}.${fraction.slice(0, 2)}`,
+                    }));
+                    setFormErrors((current) => ({ ...current, unit_cost: "" }));
+                  }}
+                  error={formErrors.unit_cost}
+                />
+              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={addDraftLine}
+                disabled={!draftLineIsValid}
+              >
+                Add Item
               </Button>
             </div>
 
             <div className="mt-4 space-y-2">
+              {formErrors.lines && (
+                <p role="alert" className="text-sm font-medium text-[var(--danger-600)]">
+                  {formErrors.lines}
+                </p>
+              )}
               {lines.length === 0 ? (
                 <div className="text-center py-6">
                   <PackagePlus size={24} className="mx-auto text-[var(--text-tertiary)] opacity-30 mb-2" />
-                  <p className="text-sm text-[var(--text-tertiary)]">No lines added yet.</p>
-                  <p className="text-xs text-[var(--text-tertiary)]">Select a product and click Add Line.</p>
+                  <p className="text-sm text-[var(--text-tertiary)]">No products added yet.</p>
                 </div>
               ) : (
-                lines.map((line, idx) => {
-                  const product = products.find((entry) => entry.id === line.product_id);
-                  const total = Number(line.qty_ordered) * Number(line.unit_cost);
-                  return (
-                    <div
-                      key={line.product_id}
-                      className="flex items-center justify-between gap-3 rounded-lg bg-[var(--surface-ground)] px-4 py-3 border border-[var(--border-subtle)]"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <span className="w-6 h-6 rounded-md bg-[var(--primary-50)] flex items-center justify-center text-[10px] font-bold text-[var(--primary-700)] flex-shrink-0">
-                          {idx + 1}
-                        </span>
+                <>
+                  <div className="hidden grid-cols-[minmax(0,1fr)_100px_120px_130px_48px] gap-3 px-4 text-[10px] font-bold uppercase tracking-wider text-[var(--text-tertiary)] md:grid">
+                    <span>Product</span>
+                    <span className="text-right">Quantity</span>
+                    <span className="text-right">Unit Cost</span>
+                    <span className="text-right">Item Total</span>
+                    <span className="sr-only">Remove</span>
+                  </div>
+                  {lines.map((line) => {
+                    const product = products.find((entry) => entry.id === line.product_id);
+                    return (
+                      <div
+                        key={line.product_id}
+                        className="grid gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-ground)] px-4 py-3 md:grid-cols-[minmax(0,1fr)_100px_120px_130px_48px] md:items-center"
+                      >
                         <div className="min-w-0">
-                          <p className="text-sm font-semibold text-[var(--text-primary)] truncate">
+                          <p className="truncate text-sm font-semibold text-[var(--text-primary)]">
                             {product?.name ?? "Unknown"}
                           </p>
                           <p className="text-[10px] font-mono text-[var(--text-tertiary)] uppercase tracking-wider">
                             {product?.sku ?? line.product_id.slice(0, 8)}
                           </p>
                         </div>
-                      </div>
-                      <div className="flex items-center gap-4 text-sm flex-shrink-0">
-                        <span className="font-mono tabular-nums text-[var(--text-secondary)]">{line.qty_ordered} units</span>
-                        <span className="font-mono tabular-nums text-[var(--text-secondary)]">{formatCurrency(line.unit_cost)}</span>
-                        <span className="font-mono tabular-nums font-bold text-[var(--text-primary)]">{formatCurrency(total)}</span>
+                        <span className="text-right font-mono text-sm tabular-nums text-[var(--text-secondary)]">
+                          {line.qty_ordered}
+                        </span>
+                        <span className="text-right font-mono text-sm tabular-nums text-[var(--text-secondary)]">
+                          {formatCents(moneyToCents(line.unit_cost) ?? 0)}
+                        </span>
+                        <span className="text-right font-mono text-sm font-bold tabular-nums text-[var(--text-primary)]">
+                          {formatCents(lineTotalCents(line))}
+                        </span>
                         <button
                           type="button"
-                          className="text-[var(--danger-500)] hover:text-[var(--danger-700)] transition-colors p-1 rounded-md hover:bg-[var(--danger-50)]"
-                          onClick={() => setLines((prev) => prev.filter((entry) => entry.product_id !== line.product_id))}
+                          aria-label={`Remove ${product?.name ?? "product"}`}
+                          className="justify-self-end rounded-md p-2 text-[var(--danger-500)] transition-colors hover:bg-[var(--danger-50)] hover:text-[var(--danger-700)]"
+                          onClick={() =>
+                            setLines((prev) =>
+                              prev.filter((entry) => entry.product_id !== line.product_id),
+                            )
+                          }
                         >
-                          <X size={14} />
+                          <Trash2 size={15} />
                         </button>
                       </div>
-                    </div>
-                  );
-                })
+                    );
+                  })}
+                </>
               )}
               {lines.length > 0 && (
-                <div className="flex justify-end pt-2 pr-1">
-                  <span className="text-xs font-bold text-[var(--text-secondary)]">
-                    Total: {formatCurrency(lines.reduce((s, l) => s + Number(l.qty_ordered) * Number(l.unit_cost), 0))}
+                <div className="flex justify-end border-t border-[var(--border-subtle)] pt-3 pr-1">
+                  <span className="text-sm font-bold text-[var(--text-primary)]">
+                    Complete Order Total:{" "}
+                    {formatCents(
+                      lines.reduce((sum, line) => sum + lineTotalCents(line), 0),
+                    )}
                   </span>
                 </div>
               )}
             </div>
           </div>
         </form>
+      </Modal>
+
+      {/* Order details */}
+      <Modal
+        open={Boolean(viewOrder)}
+        onClose={() => !saving && setViewOrder(null)}
+        title={viewOrder?.order_no ?? "Purchase Order"}
+        subtitle={viewOrder ? `${viewOrder.supplier_name ?? "Supplier"} · ${formatShortDate(viewOrder.expected_at)}` : ""}
+        size="lg"
+        footer={
+          viewOrder ? (
+            <>
+              <Button variant="ghost" onClick={() => setViewOrder(null)} disabled={saving}>
+                Close
+              </Button>
+              {canManageInventory && viewOrder.status === "draft" && (
+                <>
+                  <Button
+                    variant="secondary"
+                    icon={<Pencil size={14} />}
+                    onClick={() => openEditOrder(viewOrder)}
+                    disabled={saving}
+                  >
+                    Edit Draft
+                  </Button>
+                  <Button
+                    variant="danger"
+                    icon={<Trash2 size={14} />}
+                    onClick={() => {
+                      const order = viewOrder;
+                      setViewOrder(null);
+                      setDeleteOrderTarget(order);
+                    }}
+                    disabled={saving}
+                  >
+                    Delete Draft
+                  </Button>
+                  <Button
+                    icon={<Send size={14} />}
+                    onClick={() => {
+                      const order = viewOrder;
+                      setViewOrder(null);
+                      void runOrderAction(
+                        () => api.submitPurchaseOrder(order.id),
+                        "Purchase order submitted",
+                      );
+                    }}
+                    disabled={saving || viewOrder.lines.length === 0}
+                  >
+                    Submit Order
+                  </Button>
+                </>
+              )}
+              {canManageInventory && ["ordered", "partially_received"].includes(viewOrder.status) && (
+                <Button
+                  variant="success"
+                  icon={<Truck size={14} />}
+                  onClick={() => {
+                    const order = viewOrder;
+                    setViewOrder(null);
+                    openReceive(order);
+                  }}
+                  disabled={saving}
+                >
+                  Receive
+                </Button>
+              )}
+              {canManageInventory && viewOrder.status === "ordered" && (
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    const order = viewOrder;
+                    setViewOrder(null);
+                    setCancelOrder(order);
+                    setCancelReason("");
+                  }}
+                  disabled={saving}
+                >
+                  Cancel Order
+                </Button>
+              )}
+            </>
+          ) : null
+        }
+      >
+        {viewOrder && (
+          <div className="space-y-4">
+            <div className="grid gap-3 rounded-xl bg-[var(--surface-ground)] p-4 sm:grid-cols-4">
+              <div>
+                <p className="text-[10px] font-bold uppercase text-[var(--text-tertiary)]">Status</p>
+                <div className="mt-1"><StatusBadge status={viewOrder.status} /></div>
+              </div>
+              <div>
+                <p className="text-[10px] font-bold uppercase text-[var(--text-tertiary)]">Expected</p>
+                <p className="mt-1 text-sm font-semibold">{formatShortDate(viewOrder.expected_at)}</p>
+              </div>
+              <div>
+                <p className="text-[10px] font-bold uppercase text-[var(--text-tertiary)]">Received / Ordered</p>
+                <p className="mt-1 text-sm font-semibold">
+                  {viewOrder.total_quantity_received} / {viewOrder.total_quantity_ordered}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] font-bold uppercase text-[var(--text-tertiary)]">Order Total</p>
+                <p className="mt-1 text-sm font-bold">{formatCurrency(viewOrder.order_total)}</p>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)]">
+              <table className="w-full min-w-[650px] text-left text-sm">
+                <thead className="bg-[var(--gray-50)] text-xs text-[var(--text-secondary)]">
+                  <tr>
+                    <th className="px-4 py-3">Product</th>
+                    <th className="px-4 py-3 text-right">Quantity</th>
+                    <th className="px-4 py-3 text-right">Received</th>
+                    <th className="px-4 py-3 text-right">Unit Cost</th>
+                    <th className="px-4 py-3 text-right">Item Total</th>
+                    {viewOrder.status === "draft" && <th className="px-4 py-3 text-right">Remove</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {viewOrder.lines.map((line) => (
+                    <tr key={line.id} className="border-t border-[var(--border-subtle)]">
+                      <td className="px-4 py-3">
+                        <p className="font-semibold">{line.product_name}</p>
+                        <p className="font-mono text-[10px] text-[var(--text-tertiary)]">{line.product_sku}</p>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono">{line.qty_ordered}</td>
+                      <td className="px-4 py-3 text-right font-mono">{line.qty_received}</td>
+                      <td className="px-4 py-3 text-right font-mono">{formatCurrency(line.unit_cost)}</td>
+                      <td className="px-4 py-3 text-right font-mono font-bold">{formatCurrency(line.item_total)}</td>
+                      {viewOrder.status === "draft" && (
+                        <td className="px-4 py-3 text-right">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            icon={<Trash2 size={13} />}
+                            onClick={() => {
+                              const order = viewOrder;
+                              setViewOrder(null);
+                              setRemoveLineTarget({ order, line });
+                            }}
+                            disabled={saving}
+                          >
+                            Remove
+                          </Button>
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {viewOrder.lines.length === 0 && (
+                <p className="p-5 text-center text-sm text-[var(--text-tertiary)]">
+                  No products added yet.
+                </p>
+              )}
+            </div>
+
+            {viewOrder.notes && (
+              <div>
+                <p className="text-xs font-bold text-[var(--text-secondary)]">Notes</p>
+                <p className="mt-1 text-sm text-[var(--text-primary)]">{viewOrder.notes}</p>
+              </div>
+            )}
+
+            {viewOrder.status === "cancelled" && (
+              <div className="rounded-xl border border-[var(--danger-100)] bg-[var(--danger-50)] p-4 text-sm text-[var(--danger-800)]">
+                <p className="font-semibold">Cancelled {formatDateTime(viewOrder.cancelled_at)}</p>
+                <p className="mt-1">{viewOrder.cancellation_reason}</p>
+                <p className="mt-1 text-xs">By {viewOrder.cancelled_by_email ?? "Unknown user"}</p>
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
+
+      {/* Cancel order confirmation */}
+      <Modal
+        open={Boolean(cancelOrder)}
+        onClose={() => !saving && setCancelOrder(null)}
+        title="Cancel Order"
+        subtitle={cancelOrder ? `${cancelOrder.order_no} will remain in order history.` : ""}
+        size="sm"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setCancelOrder(null)} disabled={saving}>
+              Keep Order
+            </Button>
+            <Button
+              variant="danger"
+              onClick={confirmCancelOrder}
+              loading={saving}
+              disabled={!cancelReason.trim()}
+            >
+              Cancel Order
+            </Button>
+          </>
+        }
+      >
+        <Input
+          label="Cancellation Reason"
+          value={cancelReason}
+          maxLength={500}
+          onChange={(event) => setCancelReason(event.target.value)}
+          placeholder="Why is this order being cancelled?"
+          required
+        />
+      </Modal>
+
+      {/* Delete draft confirmation */}
+      <Modal
+        open={Boolean(deleteOrderTarget)}
+        onClose={() => !saving && setDeleteOrderTarget(null)}
+        title="Delete Draft Order"
+        subtitle="This permanently deletes the draft. Received and submitted orders cannot be deleted."
+        size="sm"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setDeleteOrderTarget(null)} disabled={saving}>
+              Keep Draft
+            </Button>
+            <Button variant="danger" onClick={confirmDeleteOrder} loading={saving}>
+              Delete Draft
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-[var(--text-secondary)]">
+          Delete <strong className="text-[var(--text-primary)]">{deleteOrderTarget?.order_no}</strong>?
+        </p>
+      </Modal>
+
+      {/* Remove saved draft item confirmation */}
+      <Modal
+        open={Boolean(removeLineTarget)}
+        onClose={() => !saving && setRemoveLineTarget(null)}
+        title="Remove Item"
+        subtitle="The item will be removed from this saved draft."
+        size="sm"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setRemoveLineTarget(null)} disabled={saving}>
+              Keep Item
+            </Button>
+            <Button variant="danger" onClick={confirmRemoveDraftLine} loading={saving}>
+              Remove Item
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-[var(--text-secondary)]">
+          Remove <strong className="text-[var(--text-primary)]">{removeLineTarget?.line.product_name}</strong>?
+        </p>
       </Modal>
 
       {/* ── Receive Modal ── */}
@@ -673,19 +1340,30 @@ export default function PurchaseOrdersPage() {
             <Button variant="ghost" onClick={() => setReceiveOrder(null)} disabled={saving}>
               Cancel
             </Button>
-            <Button variant="success" icon={<Truck size={14} />} onClick={receiveStock} loading={saving}>
+            <Button
+              variant="success"
+              icon={<Truck size={14} />}
+              onClick={receiveStock}
+              loading={saving}
+              disabled={!receiveIsReady}
+            >
               Receive Stock
             </Button>
           </>
         }
       >
         <form className="space-y-3" onSubmit={receiveStock}>
+          {receiveErrors.form && (
+            <p role="alert" className="text-sm font-medium text-[var(--danger-600)]">
+              {receiveErrors.form}
+            </p>
+          )}
           {receiveOrder?.lines.map((line) => {
             const remaining = remainingQty(line);
             const ordered = Number(line.qty_ordered ?? 0);
             const received = Number(line.qty_received ?? 0);
             const pct = ordered > 0 ? Math.round((received / ordered) * 100) : 0;
-            const draft = receiveDraft[line.id] ?? { qty_received: "0", unit_cost: line.unit_cost };
+            const draft = receiveDraft[line.id] ?? { qty_received: "", unit_cost: line.unit_cost };
             const isComplete = remaining <= 0;
 
             return (
@@ -737,37 +1415,44 @@ export default function PurchaseOrdersPage() {
                     <Input
                       label={`Receive (remaining: ${remaining})`}
                       type="text"
-                      min="0"
+                      min="1"
                       max={remaining}
-                      step="0.01"
+                      step="1"
                       value={draft.qty_received}
-                      inputMode="decimal"
+                      inputMode="numeric"
                       onChange={(event) =>
                         setReceiveDraft((prev) => ({
                           ...prev,
                           [line.id]: {
                             ...draft,
-                            qty_received: sanitizeNumericInput(event.target.value, { allowDecimal: true }),
+                            qty_received: sanitizeNumericInput(event.target.value, { allowDecimal: false }),
                           },
                         }))
                       }
+                      error={receiveErrors[line.id]}
                     />
                     <Input
                       label="Unit Cost ($)"
                       type="text"
-                      min="0"
+                      min="0.01"
                       step="0.01"
                       value={draft.unit_cost}
                       inputMode="decimal"
-                      onChange={(event) =>
+                      onChange={(event) => {
+                        const next = sanitizeNumericInput(event.target.value, { allowDecimal: true });
+                        const [whole, fraction] = next.split(".");
                         setReceiveDraft((prev) => ({
                           ...prev,
                           [line.id]: {
                             ...draft,
-                            unit_cost: sanitizeNumericInput(event.target.value, { allowDecimal: true }),
+                            unit_cost:
+                              fraction === undefined
+                                ? whole
+                                : `${whole}.${fraction.slice(0, 2)}`,
                           },
-                        }))
-                      }
+                        }));
+                      }}
+                      error={receiveErrors[`${line.id}-cost`]}
                     />
                   </div>
                 )}

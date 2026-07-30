@@ -1,16 +1,23 @@
 "use client";
 
-import { Button, Card, useToast } from "@/components/ui";
+import { DateRangeFilter, ProductFilter } from "@/components/report-filters";
+import { Button, Card, SkeletonChart, SkeletonStatCard, StatCard } from "@/components/ui";
 import { api } from "@/lib/api";
-import { useDateRange } from "@/contexts/date-context";
+import {
+  getReportDateRange,
+  type ReportDatePreset,
+  type ReportDateRange,
+} from "@/lib/report-date-ranges";
+import { loadAllProductOptions } from "@/lib/report-products";
+import type { Product } from "@/lib/types";
 import { getErrorMessage } from "@/lib/types";
-import { formatCurrency } from "@/lib/currency";
-import { AlertCircle, BarChart3, LineChart as LineChartIcon, PackageSearch, RefreshCw, TrendingUp } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { BarChart3, Boxes, LineChart as LineChartIcon, PackageCheck, RefreshCw, RotateCcw, ShoppingCart, Wallet } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
 import {
   Bar,
   BarChart,
   CartesianGrid,
+  Legend,
   Line,
   LineChart,
   ResponsiveContainer,
@@ -19,292 +26,221 @@ import {
   YAxis,
 } from "recharts";
 
-type TopMoverRow = { product__sku?: string; product__name?: string; moved?: number | string };
-type ThroughputRow = { hour?: string; count?: number | string; amount?: number | string };
+type AnalyticsData = {
+  summary: {
+    current_stock: string;
+    units_sold: string;
+    units_returned: string;
+    net_units_sold: string;
+    sales_revenue: string;
+  };
+  charts: {
+    sales_over_time: Array<{
+      day: string;
+      units_sold: string;
+      units_returned: string;
+      net_units_sold: string;
+      sales_revenue: string;
+    }>;
+    best_selling_products: Array<{
+      product_id: string;
+      sku: string;
+      name: string;
+      net_units_sold: string;
+      sales_revenue: string;
+    }>;
+    sales_by_cashier: Array<{
+      cashier: string;
+      sales_count: number;
+      sales_revenue: string;
+    }>;
+  };
+};
 
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+const initialRange = getReportDateRange("this_month");
+
+function money(value: string | number) {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+  }).format(Number(value || 0));
+}
+
+function number(value: string | number) {
+  return new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(Number(value || 0));
 }
 
 export default function AnalyticsPage() {
-  const { addToast } = useToast();
-  const [dashboardData, setDashboardData] = useState<Record<string, unknown> | null>(null);
-  const [cashierData, setCashierData] = useState<Record<string, unknown> | null>(null);
+  const [preset, setPreset] = useState<ReportDatePreset>("this_month");
+  const [range, setRange] = useState<ReportDateRange>(initialRange);
+  const [productId, setProductId] = useState("");
+  const [products, setProducts] = useState<Product[]>([]);
+  const [data, setData] = useState<AnalyticsData | null>(null);
   const [loading, setLoading] = useState(true);
-  const [mounted, setMounted] = useState(false);
-  const { dateRange } = useDateRange();
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    void loadAllProductOptions()
+      .then(setProducts)
+      .catch((err) => setError(getErrorMessage(err)));
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
+    setError("");
     try {
-      const [dashboardRes, cashierRes] = await Promise.all([
-        api.dashboardAnalytics(dateRange),
-        api.cashierAnalytics(dateRange),
-      ]);
-      setDashboardData(dashboardRes);
-      setCashierData(cashierRes);
+      const result = await api.dashboardAnalytics({
+        ...range,
+        productId: productId || undefined,
+      }) as AnalyticsData;
+      setData(result);
     } catch (err) {
-      addToast("error", getErrorMessage(err));
+      setError(getErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [addToast, dateRange]);
+  }, [productId, range]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  useEffect(() => {
-    setMounted(true);
-  }, []);
+  const changeRange = (nextPreset: ReportDatePreset, nextRange: ReportDateRange) => {
+    if (!nextRange.startDate || !nextRange.endDate || nextRange.startDate > nextRange.endDate) return;
+    setPreset(nextPreset);
+    setRange(nextRange);
+  };
 
-  const topMovers = useMemo(() => {
-    const rawCharts = asRecord(dashboardData?.charts);
-    const rows = Array.isArray(rawCharts.top_movers) ? (rawCharts.top_movers as TopMoverRow[]) : [];
-    return rows.map((row) => ({
-      sku: row.product__sku || "Unknown",
-      name: row.product__name || "Unknown",
-      moved: Math.abs(Number(row.moved ?? 0))
-    }));
-  }, [dashboardData]);
-
-  const throughput = useMemo(() => {
-    const rawData = asRecord(cashierData);
-    const rows = Array.isArray(rawData.throughput) ? (rawData.throughput as ThroughputRow[]) : [];
-    return rows.map((row) => {
-      // Backend sends TruncHour datetime as ISO string e.g. "2025-05-01T09:00:00+03:00"
-      let hourLabel = "??:??";
-      if (row.hour) {
-        const hourStr = String(row.hour);
-        const tIndex = hourStr.indexOf("T");
-        if (tIndex !== -1) {
-          hourLabel = hourStr.slice(tIndex + 1, tIndex + 6); // "09:00"
-        } else {
-          hourLabel = hourStr.slice(0, 5);
-        }
-      }
-      return {
-        hour: hourLabel,
-        count: Number(row.count ?? 0),
-        amount: Number(row.amount ?? 0),
-      };
-    });
-  }, [cashierData]);
+  const hasSales = Number(data?.summary.units_sold || 0) > 0 || Number(data?.summary.units_returned || 0) > 0;
+  const tooltipStyle = {
+    background: "var(--surface-card)",
+    border: "1px solid var(--border-default)",
+    borderRadius: "var(--radius-md)",
+    color: "var(--text-primary)",
+  };
 
   return (
     <div className="space-y-6 pb-10">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Business Intelligence</h1>
-          <p className="text-sm text-[var(--text-secondary)] mt-1">
-            Real-time performance metrics and demand forecasting.
-          </p>
+      <div
+        className="flex flex-wrap items-end justify-between gap-4 rounded-[var(--radius-lg)] border p-4"
+        style={{ background: "var(--surface-card)", borderColor: "var(--border-default)" }}
+      >
+        <div className="flex flex-1 flex-wrap items-end gap-4">
+          <DateRangeFilter preset={preset} {...range} onChange={changeRange} />
+          <ProductFilter products={products} value={productId} onChange={setProductId} />
         </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={load}
-          loading={loading}
-          icon={<RefreshCw size={16} />}
-        >
+        <Button variant="ghost" size="sm" onClick={() => void load()} loading={loading} icon={<RefreshCw size={16} />}>
           Refresh Data
         </Button>
       </div>
 
-      {/* ── Main Charts Row ── */}
-      <div className="grid gap-6 xl:grid-cols-2">
-        <Card
-          className="!p-6 flex flex-col h-[400px]"
-          title="Velocity (Top Movers)"
-        >
-          <div className="flex-1 mt-4">
-            {mounted && !loading ? (
-              topMovers.length === 0 ? (
-                <div className="h-full flex flex-col items-center justify-center text-center">
-                  <BarChart3 size={48} style={{ color: "var(--gray-300)" }} className="mb-3" />
-                  <p className="text-sm font-medium" style={{ color: "var(--text-secondary)" }}>
-                    No movement data
-                  </p>
-                  <p className="text-xs mt-1" style={{ color: "var(--text-tertiary)" }}>
-                    Process some sales to see top movers here
-                  </p>
+      {error && (
+        <div role="alert" className="rounded-[var(--radius-lg)] border border-[var(--danger-500)] bg-[var(--danger-50)] p-4 text-sm text-[var(--danger-700)]">
+          {error}
+        </div>
+      )}
+
+      {loading || !data ? (
+        <>
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
+            {Array.from({ length: 5 }, (_, index) => <SkeletonStatCard key={index} />)}
+          </div>
+          <SkeletonChart />
+        </>
+      ) : (
+        <>
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
+            <StatCard label="Current Stock" value={number(data.summary.current_stock)} icon={<Boxes size={20} />} variant="default" trend="Live value" />
+            <StatCard label="Units Sold" value={number(data.summary.units_sold)} icon={<ShoppingCart size={20} />} variant="primary" trend="Completed sales" />
+            <StatCard label="Units Returned" value={number(data.summary.units_returned)} icon={<RotateCcw size={20} />} variant="warning" trend="Customer returns" />
+            <StatCard label="Net Units Sold" value={number(data.summary.net_units_sold)} icon={<PackageCheck size={20} />} variant="success" trend="Sold minus returned" />
+            <StatCard label="Sales Revenue" value={money(data.summary.sales_revenue)} icon={<Wallet size={20} />} variant="success" trend="After discounts and refunds" />
+          </div>
+
+          {!hasSales && (
+            <div className="rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[var(--surface-card)] px-4 py-3 text-center text-sm text-[var(--text-secondary)]">
+              No sales found for this period.
+            </div>
+          )}
+
+          <div className="grid gap-6 xl:grid-cols-2">
+            <Card className="flex h-[380px] flex-col !p-6" title="Best-Selling Products">
+              {data.charts.best_selling_products.length === 0 ? (
+                <div className="flex h-full flex-col items-center justify-center text-center">
+                  <BarChart3 size={46} className="mb-3 text-[var(--gray-300)]" />
+                  <p className="text-sm font-medium text-[var(--text-secondary)]">No sales in this period.</p>
                 </div>
               ) : (
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={topMovers} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border-subtle)" />
-                    <XAxis
-                      dataKey="name"
-                      stroke="var(--text-tertiary)"
-                      fontSize={11}
-                      tickLine={false}
-                      axisLine={false}
-                      dy={10}
-                      tickFormatter={(value) => String(value).length > 12 ? `${String(value).slice(0, 10)}...` : String(value)}
-                    />
-                    <YAxis
-                      stroke="var(--text-tertiary)"
-                      fontSize={12}
-                      tickLine={false}
-                      axisLine={false}
-                    />
-                    <Tooltip
-                      cursor={{ fill: "var(--gray-50)" }}
-                      content={({ active, payload }) => {
-                        if (active && payload && payload.length) {
-                          const data = payload[0].payload as { name: string; sku: string; moved: number };
-                          return (
-                            <div className="p-3 bg-[var(--surface-card)] border border-[var(--border-default)] rounded-xl shadow-lg text-xs space-y-1">
-                              <p className="font-bold text-[var(--text-primary)]">{data.name}</p>
-                              <p className="font-mono text-[var(--text-tertiary)] uppercase tracking-wider">SKU: {data.sku}</p>
-                              <p className="font-semibold text-[var(--primary-600)] mt-1">
-                                {Number(data.moved).toLocaleString()} Units Moved
-                              </p>
-                            </div>
-                          );
-                        }
-                        return null;
-                      }}
-                    />
-                    <Bar
-                      dataKey="moved"
-                      fill="var(--primary-500)"
-                      radius={[6, 6, 0, 0]}
-                      maxBarSize={48}
-                    />
-                  </BarChart>
-                </ResponsiveContainer>
-              )
-            ) : (
-              <div className="h-full rounded-2xl bg-[var(--gray-50)] animate-pulse" />
-            )}
-          </div>
-        </Card>
+                <div className="mt-4 flex-1">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={data.charts.best_selling_products} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border-subtle)" />
+                      <XAxis
+                        dataKey="name"
+                        stroke="var(--text-tertiary)"
+                        fontSize={11}
+                        tickLine={false}
+                        axisLine={false}
+                        dy={10}
+                        tickFormatter={(value) => String(value).length > 13 ? `${String(value).slice(0, 11)}...` : String(value)}
+                      />
+                      <YAxis stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} />
+                      <Tooltip
+                        cursor={{ fill: "var(--gray-50)" }}
+                        contentStyle={tooltipStyle}
+                        formatter={(value) => [number(String(value)), "Net Units"]}
+                      />
+                      <Bar dataKey="net_units_sold" name="Net Units" fill="var(--primary-500)" radius={[6, 6, 0, 0]} maxBarSize={48} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+            </Card>
 
-        <Card
-          className="!p-6 flex flex-col h-[400px]"
-          title="Cashier Throughput"
-        >
-          <div className="flex-1 mt-4">
-            {mounted && !loading ? (
-              throughput.length === 0 ? (
-                <div className="h-full flex flex-col items-center justify-center text-center">
-                  <LineChartIcon size={48} style={{ color: "var(--gray-300)" }} className="mb-3" />
-                  <p className="text-sm font-medium" style={{ color: "var(--text-secondary)" }}>
-                    No throughput data
-                  </p>
-                  <p className="text-xs mt-1" style={{ color: "var(--text-tertiary)" }}>
-                    Cashier transactions will appear here once sales are processed
-                  </p>
+            <Card className="flex h-[380px] flex-col !p-6" title="Sales Over Time">
+              {data.charts.sales_over_time.length === 0 ? (
+                <div className="flex h-full flex-col items-center justify-center text-center">
+                  <LineChartIcon size={46} className="mb-3 text-[var(--gray-300)]" />
+                  <p className="text-sm font-medium text-[var(--text-secondary)]">No sales in this period.</p>
                 </div>
               ) : (
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={throughput} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border-subtle)" />
-                    <XAxis
-                      dataKey="hour"
-                      stroke="var(--text-tertiary)"
-                      fontSize={12}
-                      tickLine={false}
-                      axisLine={false}
-                      dy={10}
-                    />
-                    <YAxis
-                      stroke="var(--text-tertiary)"
-                      fontSize={12}
-                      tickLine={false}
-                      axisLine={false}
-                      tickFormatter={(value) => formatCurrency(value)}
-                    />
-                    <Tooltip
-                      contentStyle={{
-                        borderRadius: "var(--radius-lg)",
-                        border: "1px solid var(--border-default)",
-                        boxShadow: "var(--shadow-md)",
-                        background: "var(--surface-card)",
-                        color: "var(--text-primary)",
-                        fontSize: "13px",
-                        fontWeight: 500,
-                      }}
-                      formatter={(val: number | string | undefined, name: string | undefined) => [
-                        name === "amount" ? formatCurrency(val) : val,
-                        name === "amount" ? "Revenue" : "Transactions",
-                      ]}
-                      labelStyle={{ color: "var(--text-secondary)", marginBottom: "4px" }}
-                    />
-                    <Line
-                      type="monotone"
-                      dataKey="amount"
-                      stroke="var(--success-500)"
-                      strokeWidth={3}
-                      dot={{ r: 4, strokeWidth: 2, fill: "var(--surface-card)" }}
-                      activeDot={{ r: 6, strokeWidth: 0, fill: "var(--success-600)" }}
-                    />
-                    <Line
-                      type="monotone"
-                      dataKey="count"
-                      stroke="var(--info-500)"
-                      strokeWidth={3}
-                      dot={{ r: 4, strokeWidth: 2, fill: "var(--surface-card)" }}
-                      activeDot={{ r: 6, strokeWidth: 0, fill: "var(--info-600)" }}
-                    />
-                  </LineChart>
-                </ResponsiveContainer>
-              )
-            ) : (
-              <div className="h-full rounded-2xl bg-[var(--gray-50)] animate-pulse" />
-            )}
+                <div className="mt-4 flex-1">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={data.charts.sales_over_time} margin={{ top: 10, right: 10, left: -18, bottom: 0 }}>
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border-subtle)" />
+                      <XAxis dataKey="day" stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} dy={10} />
+                      <YAxis yAxisId="units" stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} />
+                      <YAxis yAxisId="money" orientation="right" stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} tickFormatter={(value) => money(value)} />
+                      <Tooltip contentStyle={tooltipStyle} />
+                      <Legend />
+                      <Line yAxisId="units" type="monotone" dataKey="net_units_sold" name="Net Units" stroke="var(--info-500)" strokeWidth={3} dot={{ r: 4, fill: "var(--surface-card)" }} />
+                      <Line yAxisId="money" type="monotone" dataKey="sales_revenue" name="Revenue" stroke="var(--success-500)" strokeWidth={3} dot={{ r: 4, fill: "var(--surface-card)" }} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+            </Card>
           </div>
-        </Card>
-      </div>
 
-      {/* ── Smart Forecast Pack ── */}
-      <section>
-        <div className="mb-4">
-          <h2 className="text-xl font-bold tracking-tight">Smart Forecast Pack</h2>
-          <p className="text-sm text-[var(--text-secondary)] mt-1">
-            Predictive insights based on your selected movement history.
-          </p>
-        </div>
-
-        <div className="grid gap-4 md:grid-cols-3">
-          <Card className="!p-5 border-t-4 border-t-[var(--info-500)] flex flex-col h-full">
-            <div className="flex items-center gap-3 mb-3">
-              <div className="p-2 bg-[var(--info-50)] rounded-[var(--radius-md)] text-[var(--info-600)]">
-                <TrendingUp size={20} />
-              </div>
-              <h4 className="font-semibold text-[var(--text-primary)]">Demand Forecast</h4>
+          <Card title="Sales by Cashier" subtitle="Completed sales after refunds" className="!p-5">
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+              {data.charts.sales_by_cashier.length === 0 ? (
+                <p className="py-6 text-sm text-[var(--text-secondary)]">No cashier sales in this period.</p>
+              ) : data.charts.sales_by_cashier.map((cashier) => (
+                <div key={cashier.cashier} className="rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--surface-ground)] p-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-semibold text-[var(--text-primary)]">{cashier.cashier}</p>
+                      <p className="text-xs text-[var(--text-tertiary)]">{cashier.sales_count} sales</p>
+                    </div>
+                    <p className="shrink-0 text-sm font-semibold text-[var(--success-600)]">{money(cashier.sales_revenue)}</p>
+                  </div>
+                </div>
+              ))}
             </div>
-            <p className="text-sm text-[var(--text-secondary)] leading-relaxed flex-1">
-              <em className="text-[var(--text-tertiary)]">Forecasting module requires 90 days of sales data to generate projections.</em> View your top movers in the chart above to identify fast-selling items.
-            </p>
           </Card>
-
-          <Card className="!p-5 border-t-4 border-t-[var(--warning-500)] flex flex-col h-full">
-            <div className="flex items-center gap-3 mb-3">
-              <div className="p-2 bg-[var(--warning-50)] rounded-[var(--radius-md)] text-[var(--warning-600)]">
-                <PackageSearch size={20} />
-              </div>
-              <h4 className="font-semibold text-[var(--text-primary)]">Dead Stock</h4>
-            </div>
-            <p className="text-sm text-[var(--text-secondary)] leading-relaxed flex-1">
-              Products with no sales in the last 90 days are flagged as dead stock. Check the Dashboard low-stock and dead-stock alerts for specific items requiring attention.
-            </p>
-          </Card>
-
-          <Card className="!p-5 border-t-4 border-t-[var(--success-500)] flex flex-col h-full">
-            <div className="flex items-center gap-3 mb-3">
-              <div className="p-2 bg-[var(--success-50)] rounded-[var(--radius-md)] text-[var(--success-600)]">
-                <AlertCircle size={20} />
-              </div>
-              <h4 className="font-semibold text-[var(--text-primary)]">Inventory Signals</h4>
-            </div>
-            <p className="text-sm text-[var(--text-secondary)] leading-relaxed flex-1">
-              Inventory signals are available on the Dashboard. Navigate there to view low stock alerts, dead stock warnings, and reorder recommendations based on your actual sales data.
-            </p>
-          </Card>
-        </div>
-      </section>
+        </>
+      )}
     </div>
   );
 }

@@ -10,19 +10,62 @@ import {
   Modal,
   PaginationControls,
   SkeletonTable,
-  Switch,
   useToast,
 } from "@/components/ui";
 import { useWorkspaceAccess } from "@/components/workspace-shell";
 import { apiRequest } from "@/lib/api";
-import { sanitizeNumericInput, stripDigits } from "@/lib/form-validation";
+import { sanitizeNumericInput } from "@/lib/form-validation";
 import { getErrorMessage, type Product } from "@/lib/types";
 import { formatCurrency } from "@/lib/currency";
-import { Boxes, PackagePlus, Search, Pencil, Archive } from "lucide-react";
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { inspectProductCSV, PRODUCT_CSV_COLUMNS } from "@/lib/product-csv";
+import {
+  AlertTriangle,
+  Archive,
+  Boxes,
+  CheckCircle2,
+  PackagePlus,
+  Pencil,
+  Search,
+  Upload,
+} from "lucide-react";
+import { ChangeEvent, FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { useDebounce } from "@/lib/use-debounce";
+import { useRouter } from "next/navigation";
+
+type ProductImportRow = {
+  row_number: number;
+  product_name: string;
+  sku: string;
+  sku_generated: boolean;
+  category: string;
+  selling_price: string;
+  low_stock_alert: string;
+  errors: string[];
+  warnings: string[];
+  status: "valid" | "warning" | "error";
+};
+
+type ProductImportPreview = {
+  mode: "preview";
+  rows: ProductImportRow[];
+  valid_count: number;
+  has_errors: boolean;
+};
+
+type ProductImportResult = {
+  mode: "commit";
+  imported: number;
+  detail: string;
+};
+
+type SKUSuggestion = {
+  sku: string;
+  available: boolean;
+  error?: string | null;
+};
 
 export default function ProductsPage() {
+  const router = useRouter();
   const { addToast } = useToast();
   const { hasPermission } = useWorkspaceAccess();
   const [products, setProducts] = useState<Product[]>([]);
@@ -36,15 +79,26 @@ export default function ProductsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [skuManuallyEdited, setSkuManuallyEdited] = useState(false);
+  const [formErrors, setFormErrors] = useState<Record<string, string>>({});
+  const [createdProductName, setCreatedProductName] = useState<string | null>(null);
   const [form, setForm] = useState({
     sku: "",
     name: "",
     category: "",
-    unit: "pcs",
     selling_price: "0",
     reorder_level: "0",
-    requires_serial_number: false,
   });
+
+  // CSV import state
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [selectedCSVFile, setSelectedCSVFile] = useState<File | null>(null);
+  const [importPreview, setImportPreview] = useState<ProductImportPreview | null>(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importError, setImportError] = useState("");
+  const [selectedCSVProductCount, setSelectedCSVProductCount] = useState(0);
+  const csvInputRef = useRef<HTMLInputElement>(null);
+  const importSubmissionRef = useRef(false);
 
   // Delete Modal state
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
@@ -54,12 +108,15 @@ export default function ProductsPage() {
   // Search state
   const [searchQuery, setSearchQuery] = useState("");
   const debouncedSearch = useDebounce(searchQuery, 300);
+  const debouncedProductName = useDebounce(form.name, 350);
 
-  const loadProducts = useCallback(async () => {
+  const loadProducts = useCallback(async (overrides?: { page?: number; search?: string }) => {
     setLoading(true);
     try {
+      const requestedPage = overrides?.page ?? page;
+      const requestedSearch = overrides?.search ?? debouncedSearch.trim();
       const data = await apiRequest<Product[] | { count?: number; results: Product[] }>(
-        `/products?page=${page}&page_size=${pageSize}&search=${encodeURIComponent(debouncedSearch.trim())}`,
+        `/products?page=${requestedPage}&page_size=${pageSize}&search=${encodeURIComponent(requestedSearch)}`,
       );
       const rows = Array.isArray(data) ? data : data.results ?? [];
       setProducts(rows);
@@ -75,17 +132,49 @@ export default function ProductsPage() {
     void loadProducts();
   }, [loadProducts]);
 
+  useEffect(() => {
+    if (
+      !modalOpen ||
+      editingId ||
+      skuManuallyEdited ||
+      !debouncedProductName.trim()
+    ) {
+      return;
+    }
+
+    let active = true;
+    void apiRequest<SKUSuggestion>("/products/suggest-sku", {
+      method: "POST",
+      body: { name: debouncedProductName },
+    })
+      .then((result) => {
+        if (!active) return;
+        setForm((current) => ({ ...current, sku: result.sku }));
+        setFormErrors((current) => ({
+          ...current,
+          sku: result.available ? "" : result.error || "This SKU already exists.",
+        }));
+      })
+      .catch(() => {
+        // Saving still performs authoritative backend validation.
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [debouncedProductName, editingId, modalOpen, skuManuallyEdited]);
+
   const openCreateModal = () => {
     setEditingId(null);
     setForm({
       sku: "",
       name: "",
       category: "",
-      unit: "pcs",
       selling_price: "0",
       reorder_level: "0",
-      requires_serial_number: false,
     });
+    setSkuManuallyEdited(false);
+    setFormErrors({});
     setModalOpen(true);
   };
 
@@ -95,21 +184,28 @@ export default function ProductsPage() {
       sku: p.sku,
       name: p.name,
       category: p.category || "",
-      unit: p.unit || "pcs",
       selling_price: p.selling_price.toString(),
       reorder_level: p.reorder_level?.toString() || "0",
-      requires_serial_number: Boolean(p.requires_serial_number),
     });
+    setSkuManuallyEdited(true);
+    setFormErrors({});
     setModalOpen(true);
   };
 
-  const [formErrors, setFormErrors] = useState<Record<string, string>>({});
-
   function validateForm(): boolean {
     const errors: Record<string, string> = {};
-    if (!form.sku.trim()) errors.sku = "SKU is required";
-    if (!form.name.trim()) errors.name = "Product name is required";
-    if (!form.selling_price || Number(form.selling_price) < 0) errors.selling_price = "Price must be 0 or more";
+    if (!form.sku.trim()) errors.sku = "SKU is required.";
+    if (!form.name.trim()) errors.name = "Product Name is required.";
+    if (!form.selling_price || Number(form.selling_price) < 0) {
+      errors.selling_price = "Selling Price must be zero or greater.";
+    }
+    if (
+      form.reorder_level === "" ||
+      !Number.isInteger(Number(form.reorder_level)) ||
+      Number(form.reorder_level) < 0
+    ) {
+      errors.reorder_level = "Low-Stock Alert must be a whole number of zero or greater.";
+    }
     setFormErrors(errors);
     return Object.keys(errors).length === 0;
   }
@@ -118,18 +214,29 @@ export default function ProductsPage() {
     if (!validateForm()) return;
     setSaving(true);
     try {
+      const payload: Record<string, string> = {
+        name: form.name,
+        category: form.category,
+        selling_price: form.selling_price,
+        reorder_level: form.reorder_level,
+      };
+      if (!editingId) {
+        payload.sku = form.sku;
+      }
       if (editingId) {
-        await apiRequest(`/products/${editingId}`, {
+        await apiRequest<Product>(`/products/${editingId}`, {
           method: "PATCH",
-          body: form,
+          body: payload,
         });
         addToast("success", "Product updated successfully");
       } else {
-        await apiRequest("/products", {
+        const created = await apiRequest<Product>("/products", {
           method: "POST",
-          body: form,
+          body: payload,
         });
-        addToast("success", "Product created successfully");
+        const successMessage = `${created.name} created successfully. Current stock: 0.`;
+        addToast("success", successMessage);
+        setCreatedProductName(created.name);
       }
       setModalOpen(false);
       setFormErrors({});
@@ -144,6 +251,114 @@ export default function ProductsPage() {
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
     void saveProduct();
+  }
+
+  function resetImportDialog() {
+    setSelectedCSVFile(null);
+    setSelectedCSVProductCount(0);
+    setImportPreview(null);
+    setImportError("");
+    if (csvInputRef.current) csvInputRef.current.value = "";
+  }
+
+  function openImportDialog() {
+    resetImportDialog();
+    setImportModalOpen(true);
+  }
+
+  function closeImportDialog() {
+    if (importBusy) return;
+    setImportModalOpen(false);
+    resetImportDialog();
+  }
+
+  async function handleCSVFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const input = event.currentTarget;
+    const file = event.target.files?.[0] ?? null;
+    setSelectedCSVFile(null);
+    setSelectedCSVProductCount(0);
+    setImportPreview(null);
+    setImportError("");
+
+    if (!file) {
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith(".csv")) {
+      setImportError("Choose a CSV file.");
+      input.value = "";
+      return;
+    }
+    if (file.size === 0) {
+      setImportError("CSV file is empty.");
+      input.value = "";
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setImportError("CSV file must be 2 MB or smaller.");
+      input.value = "";
+      return;
+    }
+    try {
+      const metadata = inspectProductCSV(await file.text());
+      setSelectedCSVFile(file);
+      setSelectedCSVProductCount(metadata.productCount);
+    } catch (error) {
+      setImportError(getErrorMessage(error));
+      input.value = "";
+    }
+  }
+
+  async function previewCSVFile() {
+    if (!selectedCSVFile) {
+      setImportError("Choose a CSV file first.");
+      return;
+    }
+
+    setImportBusy(true);
+    setImportError("");
+    try {
+      const body = new FormData();
+      body.append("file", selectedCSVFile);
+      body.append("mode", "preview");
+      const preview = await apiRequest<ProductImportPreview>("/import/products-csv", {
+        method: "POST",
+        body,
+      });
+      setImportPreview(preview);
+    } catch (err) {
+      setImportError(getErrorMessage(err));
+    } finally {
+      setImportBusy(false);
+    }
+  }
+
+  async function confirmProductImport() {
+    if (
+      !importPreview ||
+      importPreview.has_errors ||
+      importBusy ||
+      importSubmissionRef.current
+    ) return;
+    importSubmissionRef.current = true;
+    setImportBusy(true);
+    setImportError("");
+    try {
+      const result = await apiRequest<ProductImportResult>("/import/products-csv", {
+        method: "POST",
+        body: { mode: "commit", rows: importPreview.rows },
+      });
+      addToast("success", result.detail);
+      setImportModalOpen(false);
+      resetImportDialog();
+      setSearchQuery("");
+      setPage(1);
+      await loadProducts({ page: 1, search: "" });
+    } catch (err) {
+      setImportError(getErrorMessage(err));
+    } finally {
+      importSubmissionRef.current = false;
+      setImportBusy(false);
+    }
   }
 
   const openDeleteModal = (p: Product) => {
@@ -198,10 +413,21 @@ export default function ProductsPage() {
     },
     {
       key: "selling_price",
-      header: "Price",
+      header: "Selling Price",
       sortable: true,
       align: "right",
       render: (p) => formatCurrency(p.selling_price),
+    },
+    {
+      key: "quantity_on_hand",
+      header: "Available Stock",
+      sortable: true,
+      align: "right",
+      render: (p) => (
+        <span className="font-semibold">
+          {p.quantity_on_hand ?? "0"} <span className="text-xs font-normal text-slate-500 ml-0.5">{p.unit}</span>
+        </span>
+      ),
     },
     {
       key: "status",
@@ -219,17 +445,6 @@ export default function ProductsPage() {
         }
         return <Badge variant="success">Healthy</Badge>;
       },
-    },
-    {
-      key: "quantity_on_hand",
-      header: "On Hand",
-      sortable: true,
-      align: "right",
-      render: (p) => (
-        <span className="font-semibold">
-          {p.quantity_on_hand ?? "0"} <span className="text-xs font-normal text-slate-500 ml-0.5">{p.unit}</span>
-        </span>
-      ),
     },
     {
       key: "actions",
@@ -281,9 +496,19 @@ export default function ProductsPage() {
           />
 
           {canManageCatalog ? (
-            <Button onClick={openCreateModal} icon={<PackagePlus size={16} />}>
-              New Product
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                onClick={openImportDialog}
+                icon={<Upload size={16} />}
+                aria-label="Import products from CSV"
+              >
+                Import CSV
+              </Button>
+              <Button onClick={openCreateModal} icon={<PackagePlus size={16} />}>
+                New Product
+              </Button>
+            </div>
           ) : (
             <Badge variant="default">Read only access</Badge>
           )}
@@ -324,7 +549,11 @@ export default function ProductsPage() {
         open={modalOpen}
         onClose={() => setModalOpen(false)}
         title={editingId ? "Edit Product" : "Add New Product"}
-        subtitle={editingId ? "Modify product details and pricing." : "Create a new SKU in your master catalog."}
+        subtitle={
+          editingId
+            ? "Modify product details and pricing."
+            : "Create this product once. Add stock when products arrive."
+        }
         size="lg"
         footer={
           <>
@@ -352,37 +581,48 @@ export default function ProductsPage() {
           onSubmit={handleSubmit}
         >
           <Input
-            label="SKU"
-            id="sku"
-            placeholder="e.g. PRD-001"
-            value={form.sku}
-            onChange={(e) => { setForm({ ...form, sku: e.target.value }); setFormErrors((prev) => ({ ...prev, sku: "" })); }}
-            required
-            disabled={!!editingId}
-            error={formErrors.sku}
-          />
-          <Input
             label="Product Name"
             id="name"
             placeholder="e.g. Wireless Mouse"
             value={form.name}
-            onChange={(e) => { setForm({ ...form, name: e.target.value }); setFormErrors((prev) => ({ ...prev, name: "" })); }}
+            onChange={(e) => {
+              setForm({ ...form, name: e.target.value });
+              setFormErrors((prev) => ({ ...prev, name: "" }));
+            }}
             required
             error={formErrors.name}
+          />
+          <Input
+            label="SKU"
+            id="sku"
+            placeholder="Suggested from the product name"
+            value={form.sku}
+            onChange={(e) => {
+              setSkuManuallyEdited(true);
+              setForm({
+                ...form,
+                sku: e.target.value
+                  .toUpperCase()
+                  .replace(/[^A-Z0-9]+/g, "-")
+                  .replace(/^-|-$/g, ""),
+              });
+              setFormErrors((prev) => ({ ...prev, sku: "" }));
+            }}
+            required
+            disabled={!!editingId}
+            error={formErrors.sku}
+            helperText={
+              editingId
+                ? "Existing SKUs stay unchanged."
+                : "A readable SKU is suggested automatically. You can edit it before saving."
+            }
           />
           <Input
             label="Category"
             id="category"
             placeholder="e.g. Electronics"
             value={form.category}
-            onChange={(e) => setForm({ ...form, category: stripDigits(e.target.value) })}
-          />
-          <Input
-            label="Unit of Measure"
-            id="unit"
-            placeholder="pcs, kg, box"
-            value={form.unit}
-            onChange={(e) => setForm({ ...form, unit: stripDigits(e.target.value) })}
+            onChange={(e) => setForm({ ...form, category: e.target.value })}
           />
           <Input
             label="Selling Price ($)"
@@ -403,30 +643,236 @@ export default function ProductsPage() {
             error={formErrors.selling_price}
           />
           <Input
-            label="Reorder Level"
+            label="Low-Stock Alert"
             id="reorder_level"
             type="text"
             min="0"
-            helperText="Trigger AI low-stock alert when below this"
+            helperText="Warn me when stock reaches this quantity."
             value={form.reorder_level}
-            inputMode="decimal"
-            onChange={(e) =>
+            inputMode="numeric"
+            onChange={(e) => {
               setForm({
                 ...form,
-                reorder_level: sanitizeNumericInput(e.target.value, { allowDecimal: true }),
-              })
-            }
+                reorder_level: sanitizeNumericInput(e.target.value, { allowDecimal: false }),
+              });
+              setFormErrors((prev) => ({ ...prev, reorder_level: "" }));
+            }}
             required
+            error={formErrors.reorder_level}
           />
-          <div className="sm:col-span-2 rounded-[var(--radius-md)] border border-[var(--border-subtle)] p-4">
-            <Switch
-              checked={form.requires_serial_number}
-              onChange={(checked) => setForm({ ...form, requires_serial_number: checked })}
-              label="Requires serial numbers"
-              description="Require one serial number for each unit sold or returned."
-            />
-          </div>
         </form>
+      </Modal>
+
+      {/* Product creation next steps */}
+      <Modal
+        open={Boolean(createdProductName)}
+        onClose={() => setCreatedProductName(null)}
+        title="Product Created"
+        subtitle={`${createdProductName ?? "Product"} created successfully. Current stock: 0.`}
+        size="sm"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setCreatedProductName(null)}>
+              Done
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={() => router.push("/inventory/movements")}
+            >
+              Add Existing Stock
+            </Button>
+            <Button onClick={() => router.push("/inventory/purchase-orders")}>
+              Create Supplier Order
+            </Button>
+          </>
+        }
+      >
+        <div className="flex gap-3 rounded-[var(--radius-lg)] border border-[var(--success-100)] bg-[var(--success-50)] p-4">
+          <CheckCircle2 size={20} className="mt-0.5 flex-shrink-0 text-[var(--success-600)]" />
+          <p className="text-sm text-[var(--success-800)]">
+            The catalog entry is ready. Stock remains zero until you receive a supplier order or record real opening stock.
+          </p>
+        </div>
+      </Modal>
+
+      {/* CSV import */}
+      <Modal
+        open={importModalOpen}
+        onClose={closeImportDialog}
+        title="Import Products"
+        subtitle="Upload a CSV file to add multiple products."
+        size="xl"
+        footer={
+          importPreview ? (
+            <>
+              <Button variant="ghost" onClick={closeImportDialog} disabled={importBusy}>
+                Cancel
+              </Button>
+              {!importPreview.has_errors && (
+                <Button
+                  onClick={confirmProductImport}
+                  loading={importBusy}
+                  disabled={importBusy}
+                >
+                  Import Products
+                </Button>
+              )}
+            </>
+          ) : (
+            <>
+              <Button variant="ghost" onClick={closeImportDialog} disabled={importBusy}>
+                Cancel
+              </Button>
+              <Button
+                onClick={previewCSVFile}
+                loading={importBusy}
+                disabled={!selectedCSVFile}
+              >
+                Review Products
+              </Button>
+            </>
+          )
+        }
+      >
+        <div className="space-y-5">
+          <p className="text-xs text-[var(--text-secondary)]">
+            Accepted columns: {PRODUCT_CSV_COLUMNS.join(", ")}
+          </p>
+
+          <input
+            ref={csvInputRef}
+            id="product-csv-file"
+            type="file"
+            accept=".csv,text/csv"
+            onChange={(event) => void handleCSVFileChange(event)}
+            className="sr-only"
+          />
+
+          {!selectedCSVFile ? (
+            <label
+              htmlFor="product-csv-file"
+              className="inline-flex cursor-pointer items-center justify-center rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[var(--surface-card)] px-4 py-2 text-sm font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--gray-50)]"
+            >
+              Choose File
+            </label>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-[var(--border-subtle)] p-4">
+              <div>
+                <p className="text-sm font-semibold text-[var(--text-primary)]">
+                  {selectedCSVFile.name}
+                </p>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  {selectedCSVProductCount} products found
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={resetImportDialog}
+                  disabled={importBusy}
+                >
+                  Remove File
+                </Button>
+                <label
+                  htmlFor="product-csv-file"
+                  className="inline-flex cursor-pointer items-center justify-center rounded-[var(--radius-md)] border border-[var(--border-default)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--gray-50)]"
+                >
+                  Choose Another File
+                </label>
+              </div>
+            </div>
+          )}
+
+          {importError && (
+            <div className="flex gap-2 rounded-[var(--radius-lg)] border border-[var(--danger-100)] bg-[var(--danger-50)] p-3 text-sm text-[var(--danger-700)]">
+              <AlertTriangle size={17} className="mt-0.5 flex-shrink-0" />
+              <span>{importError}</span>
+            </div>
+          )}
+
+          {importPreview && (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-semibold text-[var(--text-primary)]">
+                    {importPreview.rows.length} product rows found
+                  </p>
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    {importPreview.has_errors
+                      ? "Fix blocking errors and check the preview again before importing."
+                      : "All rows are ready. Warnings do not block import."}
+                  </p>
+                </div>
+                <Badge variant={importPreview.has_errors ? "danger" : "success"}>
+                  {importPreview.has_errors
+                    ? `${importPreview.rows.length - importPreview.valid_count} rows need attention`
+                    : "Ready to import"}
+                </Badge>
+              </div>
+
+              <div className="overflow-x-auto rounded-[var(--radius-lg)] border border-[var(--border-subtle)]">
+                <table className="min-w-[1000px] w-full text-left text-xs">
+                  <thead className="bg-[var(--gray-50)] text-[var(--text-secondary)]">
+                    <tr>
+                      <th className="px-3 py-3 font-semibold">Row</th>
+                      <th className="px-3 py-3 font-semibold">Product Name</th>
+                      <th className="px-3 py-3 font-semibold">SKU</th>
+                      <th className="px-3 py-3 font-semibold">Category</th>
+                      <th className="px-3 py-3 font-semibold">Selling Price</th>
+                      <th className="px-3 py-3 font-semibold">Low-Stock Alert</th>
+                      <th className="px-3 py-3 font-semibold">Validation Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {importPreview.rows.map((row) => (
+                      <tr key={row.row_number} className="border-t border-[var(--border-subtle)] align-top">
+                        <td className="px-3 py-3 font-mono">{row.row_number}</td>
+                        <td className="px-3 py-3 font-medium">{row.product_name || "—"}</td>
+                        <td className="px-3 py-3">
+                          <span className="font-mono font-semibold">{row.sku || "—"}</span>
+                          {row.sku_generated && (
+                            <span className="mt-1 block text-[10px] text-[var(--text-tertiary)]">Generated</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-3">{row.category || "—"}</td>
+                        <td className="px-3 py-3 font-mono">{row.selling_price || "—"}</td>
+                        <td className="px-3 py-3 font-mono">{row.low_stock_alert || "0"}</td>
+                        <td className="px-3 py-3">
+                          <Badge
+                            variant={
+                              row.status === "error"
+                                ? "danger"
+                                : row.status === "warning"
+                                  ? "warning"
+                                  : "success"
+                            }
+                          >
+                            {row.status === "error"
+                              ? "Error"
+                              : row.status === "warning"
+                                ? "Warning"
+                                : "Valid"}
+                          </Badge>
+                          {row.errors.map((error) => (
+                            <p key={error} className="mt-1 max-w-xs text-[var(--danger-700)]">
+                              Row {row.row_number}: {error}
+                            </p>
+                          ))}
+                          {row.warnings.map((warning) => (
+                            <p key={warning} className="mt-1 max-w-xs text-[var(--warning-700)]">
+                              Row {row.row_number}: {warning}
+                            </p>
+                          ))}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
       </Modal>
 
       {/* ── Deactivate Confirmation Modal ── */}

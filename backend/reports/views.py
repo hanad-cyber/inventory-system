@@ -12,9 +12,11 @@ from rest_framework import exceptions
 from rest_framework.views import APIView
 
 from accounts.permissions import RequirePermission
+from catalog.models import Product
 from config.date_utils import coerce_datetime
 from inventory.models import InventoryBalance, StockTransaction
-from pos.models import Return, Sale
+from pos.models import Return
+from pos.reporting import build_sales_activity
 
 PDF_REPORT_ROW_LIMIT = 1000
 
@@ -279,28 +281,44 @@ class SalesReportView(BaseReportView):
 
     def get_headers_and_rows(self, request):
         start, end = _resolve_date_window(request)
-        queryset = Sale.objects.select_related("cashier")
-        queryset = _apply_date_range(queryset, start, end)
+        product = None
+        product_id = request.query_params.get("product_id")
+        if product_id:
+            try:
+                product = Product.objects.get(id=product_id)
+            except (Product.DoesNotExist, ValueError):
+                raise exceptions.ValidationError({"product_id": "Select a valid product."})
 
-        headers = ["Date", "Receipt", "Cashier", "Status", "Subtotal", "Tax", "Discount", "Total", "Paid"]
-        rows = []
-        rows_queryset = queryset.order_by("-created_at")
+        activity = build_sales_activity(start=start, end=end, product=product)
+        headers = [
+            "Receipt No.",
+            "Date",
+            "Product",
+            "SKU",
+            "Quantity",
+            "Selling Price",
+            "Discount",
+            "Cashier",
+            "Returned Quantity",
+            "Final Amount",
+        ]
+        rows = [
+            [
+                row["receipt_no"],
+                row["date"],
+                row["product"],
+                row["sku"],
+                row["quantity"],
+                row["selling_price"],
+                row["discount"],
+                row["cashier"],
+                row["returned_quantity"],
+                row["final_amount"],
+            ]
+            for row in activity["report_rows"]
+        ]
         if request.query_params.get("output", "csv").lower() == "pdf":
-            rows_queryset = rows_queryset[:PDF_REPORT_ROW_LIMIT]
-        for sale in rows_queryset:
-            rows.append(
-                [
-                    sale.created_at.isoformat(),
-                    sale.receipt_no,
-                    sale.cashier.email,
-                    sale.status,
-                    sale.subtotal,
-                    sale.tax,
-                    sale.discount,
-                    sale.total,
-                    sale.paid_total,
-                ]
-            )
+            rows = rows[:PDF_REPORT_ROW_LIMIT]
 
         subtitle = "Latest sales activity."
         if start and end:
@@ -309,6 +327,8 @@ class SalesReportView(BaseReportView):
             subtitle = f"Filtered from {start.date().isoformat()}"
         elif end:
             subtitle = f"Filtered through {end.date().isoformat()}"
+        if product:
+            subtitle = f"{subtitle} Product: {product.name} ({product.sku})."
 
         return headers, rows, subtitle
 

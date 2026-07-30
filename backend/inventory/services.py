@@ -1,7 +1,5 @@
 from decimal import Decimal
-from uuid import uuid4
-
-from django.db import models, transaction
+from django.db import IntegrityError, models, transaction
 from django.db.models import Count, Sum
 from django.utils import timezone
 from rest_framework import exceptions
@@ -14,6 +12,8 @@ from inventory.models import (
     InventoryBalance,
     PurchaseOrder,
     PurchaseOrderLine,
+    PurchaseOrderReceipt,
+    PurchaseOrderSequence,
     PurchaseOrderStatus,
     StockTakeLine,
     StockTakeSession,
@@ -28,8 +28,30 @@ def _is_whole_number(value):
 
 
 def _next_purchase_order_no():
-    stamp = timezone.now().strftime("%Y%m%d%H%M%S%f")
-    return f"PO-{stamp[-14:]}-{uuid4().hex[:4].upper()}"
+    year = timezone.localdate().year
+    try:
+        sequence = PurchaseOrderSequence.objects.select_for_update().get(year=year)
+    except PurchaseOrderSequence.DoesNotExist:
+        try:
+            with transaction.atomic():
+                PurchaseOrderSequence.objects.create(year=year, next_number=2)
+            number = 1
+        except IntegrityError:
+            sequence = PurchaseOrderSequence.objects.select_for_update().get(year=year)
+            number = sequence.next_number
+            sequence.next_number += 1
+            sequence.save(update_fields=["next_number"])
+    else:
+        number = sequence.next_number
+        sequence.next_number += 1
+        sequence.save(update_fields=["next_number"])
+
+    candidate = f"PO-{year}-{number:04d}"
+    while PurchaseOrder.objects.filter(order_no=candidate).exists():
+        number += 1
+        candidate = f"PO-{year}-{number:04d}"
+        PurchaseOrderSequence.objects.filter(year=year).update(next_number=number + 1)
+    return candidate
 
 
 def log_audit(actor, event_type, entity_type, entity_id=None, metadata=None):
@@ -129,10 +151,58 @@ def create_adjustment_request(*, product, delta_qty, reason, requested_by):
     return adjustment
 
 
-@transaction.atomic
-def create_purchase_order(*, supplier, lines_data, created_by, expected_at=None, notes=""):
+def _validate_purchase_order_fields(*, supplier, lines_data, expected_at, notes):
+    if not supplier.is_active:
+        raise exceptions.ValidationError({"supplier_id": "Select an active supplier."})
+    if expected_at is None:
+        raise exceptions.ValidationError(
+            {"expected_at": "Select an expected delivery date."}
+        )
+    if expected_at < timezone.localdate():
+        raise exceptions.ValidationError(
+            {"expected_at": "Expected Date cannot be before the order date."}
+        )
+    if len(notes) > 500:
+        raise exceptions.ValidationError(
+            {"notes": "Notes must be 500 characters or fewer."}
+        )
     if not lines_data:
-        raise exceptions.ValidationError({"detail": "Purchase order must include at least one line."})
+        raise exceptions.ValidationError(
+            {"lines": "Add at least one product before creating the order."}
+        )
+
+    seen_products = set()
+    for line_data in lines_data:
+        product = line_data["product"]
+        qty_ordered = line_data["qty_ordered"]
+        unit_cost = line_data["unit_cost"]
+        if product.id in seen_products:
+            raise exceptions.ValidationError(
+                {"lines": "The same product cannot appear twice in one order."}
+            )
+        if not product.is_active:
+            raise exceptions.ValidationError(
+                {"lines": f"Product {product.sku} is inactive."}
+            )
+        if qty_ordered <= 0 or not _is_whole_number(qty_ordered):
+            raise exceptions.ValidationError(
+                {"lines": "Quantity must be a whole number greater than zero."}
+            )
+        if unit_cost <= 0:
+            raise exceptions.ValidationError(
+                {"lines": "Unit Cost must be greater than zero."}
+            )
+        seen_products.add(product.id)
+
+
+@transaction.atomic
+def create_purchase_order(*, supplier, lines_data, created_by, expected_at, notes=""):
+    _validate_purchase_order_fields(
+        supplier=supplier,
+        lines_data=lines_data,
+        expected_at=expected_at,
+        notes=notes,
+    )
 
     order = PurchaseOrder.objects.create(
         order_no=_next_purchase_order_no(),
@@ -143,17 +213,10 @@ def create_purchase_order(*, supplier, lines_data, created_by, expected_at=None,
         status=PurchaseOrderStatus.DRAFT,
     )
 
-    seen_products = set()
     for line_data in lines_data:
-        product = line_data["product"]
-        if product.id in seen_products:
-            raise exceptions.ValidationError({"detail": f"Duplicate product {product.sku} in purchase order."})
-        if not product.is_active:
-            raise exceptions.ValidationError({"detail": f"Product {product.sku} is inactive."})
-        seen_products.add(product.id)
         PurchaseOrderLine.objects.create(
             order=order,
-            product=product,
+            product=line_data["product"],
             qty_ordered=line_data["qty_ordered"],
             unit_cost=line_data["unit_cost"],
         )
@@ -163,7 +226,66 @@ def create_purchase_order(*, supplier, lines_data, created_by, expected_at=None,
         "purchase_order_created",
         "PurchaseOrder",
         order.id,
-        {"order_no": order.order_no, "supplier_id": str(supplier.id), "line_count": len(lines_data)},
+        {
+            "order_no": order.order_no,
+            "supplier_id": str(supplier.id),
+            "line_count": len(lines_data),
+        },
+    )
+    return order
+
+
+@transaction.atomic
+def update_purchase_order(
+    *,
+    order,
+    supplier,
+    lines_data,
+    updated_by,
+    expected_at,
+    notes="",
+):
+    order = PurchaseOrder.objects.select_for_update().get(id=order.id)
+    if order.status != PurchaseOrderStatus.DRAFT:
+        raise exceptions.ValidationError(
+            {"detail": "Only draft purchase orders can be edited."}
+        )
+
+    _validate_purchase_order_fields(
+        supplier=supplier,
+        lines_data=lines_data,
+        expected_at=expected_at,
+        notes=notes,
+    )
+
+    order.supplier = supplier
+    order.expected_at = expected_at
+    order.notes = notes
+    order.save(update_fields=["supplier", "expected_at", "notes", "updated_at"])
+
+    order.lines.all().delete()
+    PurchaseOrderLine.objects.bulk_create(
+        [
+            PurchaseOrderLine(
+                order=order,
+                product=line_data["product"],
+                qty_ordered=line_data["qty_ordered"],
+                unit_cost=line_data["unit_cost"],
+            )
+            for line_data in lines_data
+        ]
+    )
+
+    log_audit(
+        updated_by,
+        "purchase_order_updated",
+        "PurchaseOrder",
+        order.id,
+        {
+            "order_no": order.order_no,
+            "supplier_id": str(supplier.id),
+            "line_count": len(lines_data),
+        },
     )
     return order
 
@@ -174,7 +296,28 @@ def submit_purchase_order(*, order, submitted_by):
     if order.status != PurchaseOrderStatus.DRAFT:
         raise exceptions.ValidationError({"detail": "Only draft purchase orders can be submitted."})
     if not order.lines.exists():
-        raise exceptions.ValidationError({"detail": "Purchase order must include at least one line."})
+        raise exceptions.ValidationError(
+            {"detail": "Add at least one product before submitting the order."}
+        )
+    if not order.supplier.is_active:
+        raise exceptions.ValidationError({"detail": "The supplier is inactive."})
+    if order.expected_at is None or order.expected_at < order.created_at.date():
+        raise exceptions.ValidationError(
+            {"detail": "A valid expected delivery date is required."}
+        )
+    for line in order.lines.select_related("product"):
+        if not line.product.is_active:
+            raise exceptions.ValidationError(
+                {"detail": f"Product {line.product.sku} is inactive."}
+            )
+        if (
+            line.qty_ordered <= 0
+            or not _is_whole_number(line.qty_ordered)
+            or line.unit_cost <= 0
+        ):
+            raise exceptions.ValidationError(
+                {"detail": "Every order item must have a valid quantity and unit cost."}
+            )
 
     order.status = PurchaseOrderStatus.ORDERED
     order.submitted_at = timezone.now()
@@ -185,46 +328,161 @@ def submit_purchase_order(*, order, submitted_by):
 
 
 @transaction.atomic
-def cancel_purchase_order(*, order, cancelled_by):
+def cancel_purchase_order(*, order, cancelled_by, reason):
     order = PurchaseOrder.objects.select_for_update().get(id=order.id)
-    if order.status in {PurchaseOrderStatus.RECEIVED, PurchaseOrderStatus.CANCELLED}:
-        raise exceptions.ValidationError({"detail": "This purchase order is already closed."})
-    if order.lines.filter(qty_received__gt=0).exists():
-        raise exceptions.ValidationError({"detail": "Purchase orders with received stock cannot be cancelled."})
+    reason = (reason or "").strip()
+    if not reason:
+        raise exceptions.ValidationError({"reason": "Enter a cancellation reason."})
+    if order.status != PurchaseOrderStatus.ORDERED:
+        raise exceptions.ValidationError(
+            {"detail": "Only ordered purchase orders can be cancelled."}
+        )
 
     order.status = PurchaseOrderStatus.CANCELLED
-    order.save(update_fields=["status", "updated_at"])
-    log_audit(cancelled_by, "purchase_order_cancelled", "PurchaseOrder", order.id, {"order_no": order.order_no})
+    order.cancelled_by = cancelled_by
+    order.cancelled_at = timezone.now()
+    order.cancellation_reason = reason
+    order.save(
+        update_fields=[
+            "status",
+            "cancelled_by",
+            "cancelled_at",
+            "cancellation_reason",
+            "updated_at",
+        ]
+    )
+    log_audit(
+        cancelled_by,
+        "purchase_order_cancelled",
+        "PurchaseOrder",
+        order.id,
+        {"order_no": order.order_no, "reason": reason},
+    )
     return order
 
 
 @transaction.atomic
-def receive_purchase_order(*, order, receipt_lines, received_by):
+def delete_purchase_order(*, order, deleted_by):
     order = PurchaseOrder.objects.select_for_update().get(id=order.id)
-    if order.status not in {PurchaseOrderStatus.ORDERED, PurchaseOrderStatus.PARTIALLY_RECEIVED}:
-        raise exceptions.ValidationError({"detail": "Only ordered purchase orders can receive stock."})
+    if order.status != PurchaseOrderStatus.DRAFT:
+        raise exceptions.ValidationError(
+            {"detail": "Only draft purchase orders can be permanently deleted."}
+        )
+    order_id = order.id
+    order_no = order.order_no
+    order.delete()
+    log_audit(
+        deleted_by,
+        "purchase_order_deleted",
+        "PurchaseOrder",
+        order_id,
+        {"order_no": order_no},
+    )
+
+
+@transaction.atomic
+def delete_purchase_order_line(*, order, line, deleted_by):
+    order = PurchaseOrder.objects.select_for_update().get(id=order.id)
+    if order.status != PurchaseOrderStatus.DRAFT:
+        raise exceptions.ValidationError(
+            {"detail": "Items can only be removed from draft purchase orders."}
+        )
+    locked_line = PurchaseOrderLine.objects.select_for_update().filter(
+        id=line.id,
+        order=order,
+    ).first()
+    if locked_line is None:
+        raise exceptions.ValidationError({"detail": "Purchase order item not found."})
+    product_id = locked_line.product_id
+    line_id = locked_line.id
+    locked_line.delete()
+    log_audit(
+        deleted_by,
+        "purchase_order_line_deleted",
+        "PurchaseOrderLine",
+        line_id,
+        {"order_id": str(order.id), "product_id": str(product_id)},
+    )
+    return order
+
+
+@transaction.atomic
+def receive_purchase_order(
+    *,
+    order,
+    receipt_lines,
+    received_by,
+    idempotency_key,
+):
+    order = PurchaseOrder.objects.select_for_update().get(id=order.id)
+    if PurchaseOrderReceipt.objects.filter(
+        order=order,
+        idempotency_key=idempotency_key,
+    ).exists():
+        return order
+    if order.status not in {
+        PurchaseOrderStatus.ORDERED,
+        PurchaseOrderStatus.PARTIALLY_RECEIVED,
+    }:
+        raise exceptions.ValidationError(
+            {
+                "detail": (
+                    "Only ordered or partially received purchase orders "
+                    "can receive stock."
+                )
+            }
+        )
     if not receipt_lines:
-        raise exceptions.ValidationError({"detail": "Receive at least one purchase order line."})
+        raise exceptions.ValidationError(
+            {"detail": "Receive at least one purchase order item."}
+        )
 
     lines_by_id = {
         str(line.id): line
         for line in PurchaseOrderLine.objects.select_for_update().select_related("product").filter(order=order)
     }
 
+    PurchaseOrderReceipt.objects.create(
+        order=order,
+        idempotency_key=idempotency_key,
+        received_by=received_by,
+    )
+    seen_line_ids = set()
     for receipt in receipt_lines:
         line = lines_by_id.get(str(receipt["line_id"]))
         if not line:
             raise exceptions.ValidationError({"detail": f"Purchase order line {receipt['line_id']} not found."})
+        if line.id in seen_line_ids:
+            raise exceptions.ValidationError(
+                {
+                    "detail": (
+                        "The same order item cannot be received twice "
+                        "in one submission."
+                    )
+                }
+            )
+        seen_line_ids.add(line.id)
 
         qty = receipt["qty_received"]
-        if qty <= 0:
-            raise exceptions.ValidationError({"detail": "Received quantity must be greater than zero."})
+        if qty <= 0 or not _is_whole_number(qty):
+            raise exceptions.ValidationError(
+                {
+                    "detail": (
+                        "Received quantity must be a whole number "
+                        "greater than zero."
+                    )
+                }
+            )
 
         remaining_qty = line.qty_ordered - line.qty_received
         if qty > remaining_qty:
             raise exceptions.ValidationError({"detail": f"Received quantity exceeds remaining quantity for {line.product.sku}."})
 
         unit_cost = receipt.get("unit_cost") if receipt.get("unit_cost") is not None else line.unit_cost
+        if unit_cost <= 0:
+            raise exceptions.ValidationError(
+                {"detail": "Unit Cost must be greater than zero."}
+            )
         line.qty_received += qty
         # ── FIX: Update line unit_cost with actual received cost for accurate reporting ──
         # This ensures PO line shows the true cost even after partial receipts with different prices
@@ -255,7 +513,12 @@ def receive_purchase_order(*, order, receipt_lines, received_by):
         "purchase_order_received",
         "PurchaseOrder",
         order.id,
-        {"order_no": order.order_no, "line_count": len(receipt_lines), "status": order.status},
+        {
+            "order_no": order.order_no,
+            "line_count": len(receipt_lines),
+            "status": order.status,
+            "idempotency_key": idempotency_key,
+        },
     )
     return order
 

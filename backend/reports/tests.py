@@ -1,6 +1,8 @@
 from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
+from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -8,7 +10,7 @@ from rest_framework.test import APITestCase
 from accounts.models import User, UserRole
 from catalog.models import Product
 from inventory.models import InventoryBalance
-from pos.models import Return, Sale, SaleItem, SaleStatus
+from pos.models import Return, ReturnItem, Sale, SaleItem, SaleStatus
 
 
 class ReportsTests(APITestCase):
@@ -39,7 +41,7 @@ class ReportsTests(APITestCase):
             total=Decimal("30.00"),
             paid_total=Decimal("30.00"),
         )
-        SaleItem.objects.create(
+        self.recent_sale_item = SaleItem.objects.create(
             sale=self.recent_sale,
             product=self.product,
             qty=Decimal("2"),
@@ -74,6 +76,12 @@ class ReportsTests(APITestCase):
             reason="Damaged",
             refund_total=Decimal("15.00"),
         )
+        ReturnItem.objects.create(
+            return_record=self.return_record,
+            sale_item=self.recent_sale_item,
+            qty=Decimal("1"),
+            line_refund=Decimal("15.00"),
+        )
         Return.objects.filter(id=self.return_record.id).update(created_at=timezone.now())
 
     def test_sales_report_filters_rows_and_generates_pdf(self):
@@ -93,6 +101,71 @@ class ReportsTests(APITestCase):
         self.assertEqual(pdf_response.status_code, status.HTTP_200_OK)
         self.assertEqual(pdf_response["Content-Type"], "application/pdf")
         self.assertTrue(pdf_response.content.startswith(b"%PDF"))
+
+    def test_sales_report_has_line_evidence_and_exact_product_filter_for_csv_and_pdf(self):
+        other_product = Product.objects.create(
+            sku="SKU-RPT-OTHER",
+            name="Other Report Product",
+            unit="pcs",
+            selling_price=Decimal("7.00"),
+        )
+        other_sale = Sale.objects.create(
+            receipt_no="R-OTHER-001",
+            cashier=self.manager,
+            status=SaleStatus.PAID,
+            subtotal=Decimal("7.00"),
+            tax=Decimal("0.00"),
+            discount=Decimal("0.00"),
+            total=Decimal("7.00"),
+            paid_total=Decimal("7.00"),
+        )
+        SaleItem.objects.create(
+            sale=other_sale,
+            product=other_product,
+            qty=Decimal("1"),
+            unit_price=Decimal("7.00"),
+            line_total=Decimal("7.00"),
+        )
+        today = timezone.now().date().isoformat()
+        params = {
+            "start_date": today,
+            "end_date": today,
+            "product_id": str(self.product.id),
+        }
+        self.client.force_authenticate(self.manager)
+
+        csv_response = self.client.get("/api/v1/reports/sales", {**params, "output": "csv"})
+        csv_text = csv_response.content.decode("utf-8")
+        self.assertEqual(csv_response.status_code, status.HTTP_200_OK)
+        self.assertIn(
+            "Receipt No.,Date,Product,SKU,Quantity,Selling Price,Discount,Cashier,Returned Quantity,Final Amount",
+            csv_text,
+        )
+        self.assertIn(self.product.sku, csv_text)
+        self.assertNotIn(other_product.sku, csv_text)
+        self.assertIn(",1.00,15.00", csv_text)
+
+        with patch("reports.views._pdf_response") as pdf_response:
+            pdf_response.return_value = HttpResponse(b"%PDF", content_type="application/pdf")
+            response = self.client.get("/api/v1/reports/sales", {**params, "output": "pdf"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        pdf_headers = pdf_response.call_args.args[2]
+        pdf_rows = pdf_response.call_args.args[3]
+        self.assertEqual(pdf_headers[0], "Receipt No.")
+        self.assertTrue(pdf_rows)
+        self.assertTrue(all(row[3] == self.product.sku for row in pdf_rows))
+
+    def test_sales_report_rejects_unknown_product_filter(self):
+        self.client.force_authenticate(self.manager)
+        response = self.client.get(
+            "/api/v1/reports/sales",
+            {
+                "output": "csv",
+                "product_id": "00000000-0000-0000-0000-000000000000",
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_returns_report_filters_rows(self):
         self.client.force_authenticate(self.manager)

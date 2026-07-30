@@ -1,6 +1,3 @@
-import csv
-import io
-
 from django.db import transaction
 from rest_framework import status, viewsets
 from rest_framework.response import Response
@@ -8,7 +5,9 @@ from rest_framework.views import APIView
 
 from accounts.permissions import RequirePermission
 from .models import Product, Supplier
+from .product_import import ProductCSVError, parse_product_csv, validate_import_rows
 from .serializers import ProductSerializer, SupplierSerializer
+from .sku import suggest_sku
 
 
 class CatalogPermissionMixin:
@@ -72,65 +71,81 @@ class ProductCSVImportView(APIView):
     required_permission = "manage_catalog"
 
     def post(self, request):
-        upload = request.FILES.get("file")
-        commit = str(request.data.get("commit", "false")).lower() == "true"
-        if upload is None:
-            return Response({"detail": "Missing CSV file in 'file' form field."}, status=status.HTTP_400_BAD_REQUEST)
+        mode = str(request.data.get("mode", "preview")).casefold()
+        try:
+            if request.FILES.get("file") is not None:
+                rows = parse_product_csv(request.FILES["file"])
+            else:
+                rows = request.data.get("rows")
+            validation = validate_import_rows(rows)
+        except ProductCSVError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-        raw = upload.read().decode("utf-8-sig")
-        reader = csv.DictReader(io.StringIO(raw))
-        required_columns = {"sku", "name", "unit", "selling_price"}
-        if not required_columns.issubset(set(reader.fieldnames or [])):
+        if mode != "commit":
+            return Response({"mode": "preview", **validation})
+
+        if validation["has_errors"]:
             return Response(
-                {"detail": f"CSV must include columns: {sorted(required_columns)}"},
+                {
+                    "detail": "Import has validation errors. No products were saved.",
+                    "mode": "commit",
+                    **validation,
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        created = 0
-        updated = 0
-        errors = []
+        try:
+            with transaction.atomic():
+                for row in validation["rows"]:
+                    serializer = ProductSerializer(
+                        data={
+                            "sku": row["sku"],
+                            "name": row["product_name"],
+                            "category": row["category"],
+                            "unit": "pcs",
+                            "reorder_level": row["low_stock_alert"],
+                            "selling_price": row["selling_price"],
+                            "requires_serial_number": False,
+                        },
+                        context={"request": request},
+                    )
+                    serializer.is_valid(raise_exception=True)
+                    serializer.save()
+        except Exception:
+            return Response(
+                {"detail": "Import could not be completed. No products were saved."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        for i, row in enumerate(reader, start=2):
-            sku = (row.get("sku") or "").strip()
-            name = (row.get("name") or "").strip()
-            if not sku or not name:
-                errors.append({"row": i, "error": "sku and name are required"})
-                continue
-
-            try:
-                selling_price = row.get("selling_price") or "0"
-                payload = {
-                    "name": name,
-                    "category": (row.get("category") or "").strip(),
-                    "unit": (row.get("unit") or "pcs").strip(),
-                    "reorder_level": row.get("reorder_level") or 0,
-                    "selling_price": selling_price,
-                    "is_active": str(row.get("is_active", "true")).lower() != "false",
-                }
-                product = Product.objects.filter(sku=sku).first()
-                if commit:
-                    if product:
-                        for field, value in payload.items():
-                            setattr(product, field, value)
-                        product.save()
-                        updated += 1
-                    else:
-                        Product.objects.create(sku=sku, **payload)
-                        created += 1
-                else:
-                    if product:
-                        updated += 1
-                    else:
-                        created += 1
-            except Exception as exc:
-                errors.append({"row": i, "error": str(exc)})
-
+        imported_count = len(validation["rows"])
         return Response(
             {
-                "mode": "commit" if commit else "preview",
-                "created": created,
-                "updated": updated,
-                "errors": errors,
+                "mode": "commit",
+                "imported": imported_count,
+                "detail": (
+                    f"{imported_count} products imported successfully. "
+                    "Current stock: 0."
+                ),
             },
-            status=status.HTTP_200_OK,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class ProductSKUSuggestionView(APIView):
+    permission_classes = [RequirePermission]
+    required_permission = "manage_catalog"
+
+    def post(self, request):
+        name = str(request.data.get("name", "")).strip()
+        if not name:
+            return Response({"sku": "", "available": True})
+
+        sku = suggest_sku(name)
+        available = bool(sku) and not Product.objects.filter(sku__iexact=sku).exists()
+        return Response(
+            {
+                "sku": sku,
+                "available": available,
+                "error": None if available else f"SKU {sku} already exists.",
+            }
         )

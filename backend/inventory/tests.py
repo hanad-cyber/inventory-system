@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from django.db import IntegrityError
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -182,6 +183,7 @@ class PurchaseOrderAPITests(APITestCase):
             "/api/v1/purchase-orders",
             {
                 "supplier_id": str(self.supplier.id),
+                "expected_at": str(timezone.localdate()),
                 "notes": "Weekly replenishment",
                 "lines": [
                     {
@@ -203,7 +205,10 @@ class PurchaseOrderAPITests(APITestCase):
 
         receive_response = self.client.post(
             f"/api/v1/purchase-orders/{order_id}/receive",
-            {"lines": [{"line_id": line_id, "qty_received": "5", "unit_cost": "13.00"}]},
+            {
+                "idempotency_key": "existing-test-receipt-1",
+                "lines": [{"line_id": line_id, "qty_received": "5", "unit_cost": "13.00"}],
+            },
             format="json",
         )
         self.assertEqual(receive_response.status_code, status.HTTP_200_OK)
@@ -217,6 +222,7 @@ class PurchaseOrderAPITests(APITestCase):
             "/api/v1/purchase-orders",
             {
                 "supplier_id": str(self.supplier.id),
+                "expected_at": str(timezone.localdate()),
                 "lines": [
                     {
                         "product_id": str(self.product.id),
@@ -233,7 +239,10 @@ class PurchaseOrderAPITests(APITestCase):
 
         response = self.client.post(
             f"/api/v1/purchase-orders/{order_id}/receive",
-            {"lines": [{"line_id": line_id, "qty_received": "3"}]},
+            {
+                "idempotency_key": "existing-test-receipt-2",
+                "lines": [{"line_id": line_id, "qty_received": "3"}],
+            },
             format="json",
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)

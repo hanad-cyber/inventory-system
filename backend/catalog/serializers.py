@@ -4,6 +4,7 @@ from rest_framework import serializers
 
 from accounts.models import ROLE_PERMISSIONS
 from .models import Product, Supplier
+from .sku import normalize_sku
 
 
 class ProductSerializer(serializers.ModelSerializer):
@@ -40,8 +41,32 @@ class ProductSerializer(serializers.ModelSerializer):
 
     def validate_reorder_level(self, value):
         if value < Decimal("0"):
-            raise serializers.ValidationError("Reorder level cannot be negative.")
+            raise serializers.ValidationError("Low-Stock Alert must be zero or greater.")
+        if value != value.to_integral_value():
+            raise serializers.ValidationError("Low-Stock Alert must be a whole number.")
         return value
+
+    def validate_name(self, value):
+        value = " ".join(value.split())
+        if not value:
+            raise serializers.ValidationError("Product name is required.")
+        return value
+
+    def validate_sku(self, value):
+        normalized = normalize_sku(value)
+        if not normalized:
+            raise serializers.ValidationError("SKU is required.")
+
+        queryset = Product.objects.filter(sku__iexact=normalized)
+        if self.instance is not None:
+            queryset = queryset.exclude(pk=self.instance.pk)
+        if queryset.exists():
+            raise serializers.ValidationError(f"SKU {normalized} already exists.")
+        return normalized
+
+    def create(self, validated_data):
+        validated_data.setdefault("unit", "pcs")
+        return super().create(validated_data)
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -66,6 +91,7 @@ class SupplierSerializer(serializers.ModelSerializer):
             "phone",
             "email",
             "address",
+            "is_active",
             "created_at",
             "updated_at",
         )

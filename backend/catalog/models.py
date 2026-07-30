@@ -18,12 +18,14 @@ class Supplier(TimeStampedModel):
     phone = models.CharField(max_length=50, blank=True)
     email = models.EmailField(blank=True)
     address = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
 
     class Meta:
         ordering = ["name"]
         indexes = [
             models.Index(fields=["name"]),
             models.Index(fields=["created_at"]),
+            models.Index(fields=["is_active", "name"], name="catalog_sup_active_name_idx"),
         ]
 
     def __str__(self):

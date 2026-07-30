@@ -35,6 +35,8 @@ type QueryValue = string | number | boolean | null | undefined;
 export type DateRangeFilters = {
   startDate?: string;
   endDate?: string;
+  productId?: string;
+  revenueGrouping?: "hour" | "day" | "month";
 };
 
 export type PaginationFilters = {
@@ -325,7 +327,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   return (await res.json()) as T;
 }
 
-async function apiBlobRequest(path: string, options: RequestOptions = {}): Promise<{ blob: Blob; filename: string }> {
+export async function apiBlobRequest(path: string, options: RequestOptions = {}): Promise<{ blob: Blob; filename: string }> {
   let res: Response;
   try {
     res = await performRequest(path, options, true);
@@ -426,6 +428,8 @@ export const api = {
       buildApiPath("/analytics/dashboard", {
         start_date: filters.startDate,
         end_date: filters.endDate,
+        product_id: filters.productId,
+        revenue_grouping: filters.revenueGrouping,
       }),
     ),
   cashierAnalytics: (filters: DateRangeFilters = {}) =>
@@ -448,7 +452,17 @@ export const api = {
       }),
     ),
   purchaseOrders: (filters: PaginationFilters = {}) =>
-    apiRequest<PurchaseOrder[] | { results: PurchaseOrder[] }>(
+    apiRequest<PurchaseOrder[] | {
+      results: PurchaseOrder[];
+      summary?: {
+        all: number;
+        cancelled: number;
+        draft: number;
+        ordered: number;
+        partially_received: number;
+        received: number;
+      };
+    }>(
       buildApiPath("/purchase-orders", {
         page: filters.page,
         page_size: filters.pageSize,
@@ -466,17 +480,42 @@ export const api = {
       method: "POST",
       body: payload,
     }),
+  updatePurchaseOrder: (
+    orderId: string,
+    payload: {
+      supplier_id: string;
+      expected_at?: string;
+      notes?: string;
+      lines: Array<{ product_id: string; qty_ordered: string; unit_cost: string }>;
+    },
+  ) =>
+    apiRequest<PurchaseOrder>(`/purchase-orders/${orderId}`, {
+      method: "PUT",
+      body: payload,
+    }),
   submitPurchaseOrder: (orderId: string) =>
     apiRequest<PurchaseOrder>(`/purchase-orders/${orderId}/submit`, {
       method: "POST",
     }),
-  cancelPurchaseOrder: (orderId: string) =>
+  deletePurchaseOrder: (orderId: string) =>
+    apiRequest<void>(`/purchase-orders/${orderId}`, {
+      method: "DELETE",
+    }),
+  deletePurchaseOrderLine: (orderId: string, lineId: string) =>
+    apiRequest<PurchaseOrder>(`/purchase-orders/${orderId}/lines/${lineId}`, {
+      method: "DELETE",
+    }),
+  cancelPurchaseOrder: (orderId: string, reason: string) =>
     apiRequest<PurchaseOrder>(`/purchase-orders/${orderId}/cancel`, {
       method: "POST",
+      body: { reason },
     }),
   receivePurchaseOrder: (
     orderId: string,
-    payload: { lines: Array<{ line_id: string; qty_received: string; unit_cost?: string }> },
+    payload: {
+      idempotency_key: string;
+      lines: Array<{ line_id: string; qty_received: string; unit_cost?: string }>;
+    },
   ) =>
     apiRequest<PurchaseOrder>(`/purchase-orders/${orderId}/receive`, {
       method: "POST",

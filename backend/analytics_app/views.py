@@ -13,7 +13,8 @@ from accounts.permissions import RequireAnyPermission, RequirePermission
 from catalog.models import Product
 from config.date_utils import resolve_date_window
 from inventory.models import InventoryBalance, StockTransaction, StockTransactionType
-from pos.models import Payment, Return, Sale, SaleStatus
+from pos.models import CashierShift, Return, Sale, SaleStatus
+from pos.reporting import REVENUE_GROUPINGS, build_sales_activity
 
 
 def decimal_coalesce(expression, *, max_digits, decimal_places):
@@ -37,65 +38,58 @@ class DashboardAnalyticsView(APIView):
             default_end=end_date,
         )
 
+        product = None
+        product_id = request.query_params.get("product_id")
+        if product_id:
+            try:
+                product = Product.objects.get(id=product_id)
+            except (Product.DoesNotExist, ValueError):
+                raise exceptions.ValidationError({"product_id": "Select a valid product."})
+
+        revenue_grouping = request.query_params.get("revenue_grouping", "day")
+        if revenue_grouping not in REVENUE_GROUPINGS:
+            raise exceptions.ValidationError(
+                {"revenue_grouping": "Use hour, day or month."}
+            )
+
+        inventory_qs = InventoryBalance.objects.select_related("product")
+        if product is not None:
+            inventory_qs = inventory_qs.filter(product=product)
+
         total_products = Product.objects.count()
-        low_stock_count = InventoryBalance.objects.filter(
+        low_stock_count = inventory_qs.filter(
             quantity_on_hand__lte=F("product__reorder_level")
         ).count()
-
-        sales_qs = Sale.objects.filter(created_at__range=[start_date, end_date])
-        returns_qs = Return.objects.filter(created_at__range=[start_date, end_date])
-        gross_sales_qs = sales_qs.filter(status__in=[SaleStatus.PAID, SaleStatus.REFUNDED])
-
-        total_paid = (
-            gross_sales_qs.aggregate(total=decimal_coalesce(Sum("paid_total"), max_digits=12, decimal_places=2))
-            .get("total")
+        current_stock = (
+            inventory_qs.aggregate(
+                total=decimal_coalesce(
+                    Sum("quantity_on_hand"),
+                    max_digits=16,
+                    decimal_places=2,
+                )
+            ).get("total")
             or Decimal("0")
         )
-        total_refunds = (
-            returns_qs.aggregate(total=decimal_coalesce(Sum("refund_total"), max_digits=12, decimal_places=2))
-            .get("total")
-            or Decimal("0")
+
+        activity = build_sales_activity(
+            start=start_date,
+            end=end_date,
+            product=product,
+            revenue_grouping=revenue_grouping,
         )
-        total_revenue = total_paid - total_refunds
-
-        revenue_by_day = defaultdict(Decimal)
-        for row in (
-            gross_sales_qs.annotate(day=TruncDate("created_at"))
-            .values("day")
-            .annotate(amount=decimal_coalesce(Sum("paid_total"), max_digits=12, decimal_places=2))
-            .order_by("day")
-        ):
-            revenue_by_day[row["day"]] += row["amount"] or Decimal("0")
-
-        for row in (
-            returns_qs.annotate(day=TruncDate("created_at"))
-            .values("day")
-            .annotate(amount=decimal_coalesce(Sum("refund_total"), max_digits=12, decimal_places=2))
-            .order_by("day")
-        ):
-            revenue_by_day[row["day"]] -= row["amount"] or Decimal("0")
-
+        activity_summary = activity["summary"]
         revenue_trend = [
-            {"day": day, "amount": amount}
-            for day, amount in sorted(revenue_by_day.items(), key=lambda item: item[0])
+            {
+                "day": row["day"],
+                "period_start": row["period_start"],
+                "grouping": row["grouping"],
+                "x_label": row["x_label"],
+                "period_label": row["period_label"],
+                "amount": row["sales_revenue"],
+                "amount_minor": row["amount_minor"],
+            }
+            for row in activity["sales_over_time"]
         ]
-
-        payment_breakdown = list(
-            Payment.objects.filter(
-                sale__status__in=[SaleStatus.PAID, SaleStatus.REFUNDED],
-                created_at__range=[start_date, end_date],
-            )
-            .values("method")
-            .annotate(amount=decimal_coalesce(Sum("amount"), max_digits=12, decimal_places=2))
-            .order_by("method")
-        )
-
-        top_movers = list(
-            StockTransaction.objects.filter(type=StockTransactionType.SALE, created_at__range=[start_date, end_date])
-            .values("product__sku", "product__name")
-            .annotate(moved=decimal_coalesce(Sum(F("qty_delta") * -1), max_digits=14, decimal_places=2))
-            .order_by("-moved")[:10]
-        )
 
         shrinkage_trend = list(
             StockTransaction.objects.filter(
@@ -113,18 +107,34 @@ class DashboardAnalyticsView(APIView):
             "summary": {
                 "total_products": total_products,
                 "low_stock_count": low_stock_count,
-                "total_revenue": total_revenue,
-                "total_revenue_30d": total_revenue,
+                "current_stock": current_stock,
+                "open_cashier_shifts": CashierShift.objects.filter(closed_at__isnull=True).count(),
+                **activity_summary,
+                "items_sold": activity_summary["units_sold"],
+                "total_revenue": activity_summary["sales_revenue"],
+                "total_revenue_30d": activity_summary["sales_revenue"],
             },
             "charts": {
                 "revenue_trend": revenue_trend,
-                "payment_breakdown": payment_breakdown,
-                "top_movers": top_movers,
+                "sales_over_time": activity["sales_over_time"],
+                "best_selling_products": activity["best_selling_products"],
+                "sales_by_cashier": activity["sales_by_cashier"],
+                # Compatibility alias for older clients.
+                "top_movers": [
+                    {
+                        "product__sku": row["sku"],
+                        "product__name": row["name"],
+                        "moved": row["net_units_sold"],
+                    }
+                    for row in activity["best_selling_products"]
+                ],
                 "shrinkage_trend": shrinkage_trend,
             },
             "filters": {
                 "start_date": start_date.date().isoformat(),
                 "end_date": end_date.date().isoformat(),
+                "product_id": str(product.id) if product else None,
+                "revenue_grouping": revenue_grouping,
             },
         }
         return Response(data)

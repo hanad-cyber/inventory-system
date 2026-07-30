@@ -95,6 +95,15 @@ class PurchaseOrder(models.Model):
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="purchase_orders_created")
     submitted_at = models.DateTimeField(blank=True, null=True)
     received_at = models.DateTimeField(blank=True, null=True)
+    cancelled_at = models.DateTimeField(blank=True, null=True)
+    cancelled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="purchase_orders_cancelled",
+        blank=True,
+        null=True,
+    )
+    cancellation_reason = models.CharField(max_length=500, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -134,6 +143,38 @@ class PurchaseOrderLine(models.Model):
 
     def __str__(self):
         return f"{self.order.order_no} - {self.product.sku}"
+
+
+class PurchaseOrderSequence(models.Model):
+    year = models.PositiveIntegerField(primary_key=True)
+    next_number = models.PositiveIntegerField(default=1)
+
+
+class PurchaseOrderReceipt(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    order = models.ForeignKey(
+        PurchaseOrder,
+        on_delete=models.PROTECT,
+        related_name="receipts",
+    )
+    idempotency_key = models.CharField(max_length=64)
+    received_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="purchase_order_receipts",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["order", "idempotency_key"],
+                name="purchaseorderreceipt_order_key_unique",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["order", "created_at"], name="inv_po_receipt_created_idx"),
+        ]
 
 
 class AdjustmentRequest(models.Model):
