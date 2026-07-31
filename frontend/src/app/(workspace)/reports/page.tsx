@@ -94,7 +94,7 @@ export default function ReportsPage() {
     setRange(nextRange);
   };
 
-  const download = async (report: ReportDefinition, output: "csv" | "pdf") => {
+  const download = async (report: ReportDefinition, output: "xlsx" | "pdf" | "csv") => {
     const requestId = `${report.id}-${output}`;
     setDownloading(requestId);
     setMessage(null);
@@ -114,7 +114,7 @@ export default function ReportsPage() {
       anchor.click();
       anchor.remove();
       URL.revokeObjectURL(url);
-      setMessage({ kind: "success", text: `${report.title} downloaded as ${output.toUpperCase()}.` });
+      setMessage({ kind: "success", text: `${report.title} downloaded as ${output === "xlsx" ? "Excel" : output.toUpperCase()}.` });
     } catch (err) {
       setMessage({ kind: "error", text: getErrorMessage(err) });
     } finally {
@@ -180,12 +180,12 @@ export default function ReportsPage() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => void download(report, "csv")}
+                  onClick={() => void download(report, "xlsx")}
                   disabled={Boolean(downloading)}
                   className="flex flex-1 items-center justify-center gap-2 rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--surface-ground)] py-2.5 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--success-200)] hover:bg-[var(--success-50)] hover:text-[var(--success-700)] disabled:opacity-50"
                 >
-                  {downloading === `${report.id}-csv` ? <Loader2 size={14} className="animate-spin" /> : <FileSpreadsheet size={14} />}
-                  {downloading === `${report.id}-csv` ? "Downloading..." : "Download CSV"}
+                  {downloading === `${report.id}-xlsx` ? <Loader2 size={14} className="animate-spin" /> : <FileSpreadsheet size={14} />}
+                  {downloading === `${report.id}-xlsx` ? "Downloading..." : "Download Excel"}
                 </button>
                 <button
                   type="button"

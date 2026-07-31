@@ -423,5 +423,47 @@ class ReportsTests(APITestCase):
     def test_invalid_report_output_is_rejected(self):
         self.client.force_authenticate(self.manager)
 
-        response = self.client.get("/api/v1/reports/sales", {"output": "xlsx"})
+        response = self.client.get("/api/v1/reports/sales", {"output": "invalid"})
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_sales_report_generates_xlsx(self):
+        import openpyxl
+        from io import BytesIO
+        self.client.force_authenticate(self.manager)
+        params = {
+            "start_date": (timezone.now() - timedelta(days=1)).date().isoformat(),
+            "end_date": timezone.now().date().isoformat(),
+        }
+
+        response = self.client.get("/api/v1/reports/sales", {**params, "output": "xlsx"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response["Content-Type"],
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        
+        # Verify it opens successfully with openpyxl
+        wb = openpyxl.load_workbook(BytesIO(response.content))
+        self.assertIn("Sales", wb.sheetnames)
+        ws = wb.active
+        self.assertEqual(ws["A1"].value, "Sales")
+        self.assertEqual(ws["A4"].value, "Receipt No.")
+        self.assertEqual(ws["A5"].value, self.recent_sale.receipt_no)
+
+    def test_movements_report_references_are_human_readable(self):
+        # Create a movement transaction referencing a sale
+        tx = StockTransaction.objects.create(
+            product=self.product,
+            type=StockTransactionType.SALE,
+            qty_delta=Decimal("-2"),
+            performed_by=self.manager,
+            reference_type="sale",
+            reference_id=self.recent_sale.id,
+        )
+        self.client.force_authenticate(self.manager)
+        
+        response = self.client.get("/api/v1/reports/movements", {"output": "csv"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        content = response.content.decode("utf-8")
+        self.assertIn(self.recent_sale.receipt_no, content)
+        self.assertNotIn(str(self.recent_sale.id), content)

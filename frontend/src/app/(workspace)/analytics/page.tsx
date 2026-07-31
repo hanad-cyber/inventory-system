@@ -18,8 +18,6 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
-  Line,
-  LineChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -64,6 +62,14 @@ function money(value: string | number) {
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",
+  }).format(Number(value || 0));
+}
+
+function moneyAxis(value: string | number) {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: 0,
   }).format(Number(value || 0));
 }
 
@@ -124,6 +130,20 @@ export default function AnalyticsPage() {
     borderRadius: "var(--radius-md)",
     color: "var(--text-primary)",
   };
+
+  const unitsValues = data
+    ? data.charts.sales_over_time.map((d) => Number(d.net_units_sold || 0))
+    : [];
+  const minUnits = unitsValues.length ? Math.min(...unitsValues, 0) : 0;
+  const maxUnits = unitsValues.length ? Math.max(...unitsValues, 0) : 1;
+  const adjustedMin = minUnits;
+  const adjustedMax = maxUnits === minUnits ? minUnits + 1 : maxUnits;
+  const rangeUnits = adjustedMax - adjustedMin;
+  const unitsTickCount = rangeUnits < 5 ? rangeUnits + 1 : undefined;
+
+  const maxBestSellingUnits = data
+    ? Math.max(...data.charts.best_selling_products.map((p) => Number(p.net_units_sold || 0)), 1)
+    : 1;
 
   return (
     <div className="space-y-6 pb-10">
@@ -190,7 +210,15 @@ export default function AnalyticsPage() {
                         dy={10}
                         tickFormatter={(value) => String(value).length > 13 ? `${String(value).slice(0, 11)}...` : String(value)}
                       />
-                      <YAxis stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} />
+                      <YAxis
+                        stroke="var(--text-tertiary)"
+                        fontSize={12}
+                        tickLine={false}
+                        axisLine={false}
+                        allowDecimals={false}
+                        domain={[0, maxBestSellingUnits]}
+                        tickCount={maxBestSellingUnits < 5 ? maxBestSellingUnits + 1 : 5}
+                      />
                       <Tooltip
                         cursor={{ fill: "var(--gray-50)" }}
                         contentStyle={tooltipStyle}
@@ -203,7 +231,7 @@ export default function AnalyticsPage() {
               )}
             </Card>
 
-            <Card className="flex h-[380px] flex-col !p-6" title="Units Sold Over Time">
+            <Card className="flex h-[380px] flex-col !p-6" title="Net Units Sold Over Time">
               {data.charts.sales_over_time.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center text-center">
                   <LineChartIcon size={46} className="mb-3 text-[var(--gray-300)]" />
@@ -212,13 +240,34 @@ export default function AnalyticsPage() {
               ) : (
                 <div className="mt-4 flex-1">
                   <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={data.charts.sales_over_time} margin={{ top: 10, right: 10, left: -18, bottom: 0 }}>
+                    <BarChart data={data.charts.sales_over_time} margin={{ top: 10, right: 10, left: -18, bottom: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border-subtle)" />
                       <XAxis dataKey="x_label" stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} dy={10} />
-                      <YAxis stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} tickFormatter={number} />
-                      <Tooltip contentStyle={tooltipStyle} formatter={(value) => [number(String(value)), "Net Units Sold"]} />
-                      <Line type="monotone" dataKey="net_units_sold" name="Net Units Sold" stroke="var(--info-500)" strokeWidth={3} dot={{ r: 4, fill: "var(--surface-card)" }} />
-                    </LineChart>
+                      <YAxis
+                        stroke="var(--text-tertiary)"
+                        fontSize={12}
+                        tickLine={false}
+                        axisLine={false}
+                        allowDecimals={false}
+                        domain={[adjustedMin, adjustedMax]}
+                        tickCount={unitsTickCount}
+                      />
+                      <Tooltip
+                        cursor={false}
+                        content={({ active, payload, label }) => {
+                          if (active && payload && payload.length) {
+                            const val = payload[0].value;
+                            return (
+                              <div className="rounded-[var(--radius-md)] border p-2 text-xs" style={tooltipStyle}>
+                                {label} — {val} {Number(val) === 1 ? "unit" : "units"}
+                              </div>
+                            );
+                          }
+                          return null;
+                        }}
+                      />
+                      <Bar dataKey="net_units_sold" fill="var(--info-500)" radius={[4, 4, 0, 0]} maxBarSize={48} />
+                    </BarChart>
                   </ResponsiveContainer>
                 </div>
               )}
@@ -233,13 +282,25 @@ export default function AnalyticsPage() {
               ) : (
                 <div className="mt-4 flex-1">
                   <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={data.charts.sales_over_time} margin={{ top: 10, right: 10, left: -18, bottom: 0 }}>
+                    <BarChart data={data.charts.sales_over_time} margin={{ top: 10, right: 10, left: -18, bottom: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border-subtle)" />
                       <XAxis dataKey="x_label" stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} dy={10} />
-                      <YAxis stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} tickFormatter={money} />
-                      <Tooltip contentStyle={tooltipStyle} formatter={(value) => [money(Number(value)), "Revenue"]} />
-                      <Line type="monotone" dataKey="sales_revenue" name="Revenue" stroke="var(--success-500)" strokeWidth={3} dot={{ r: 4, fill: "var(--surface-card)" }} />
-                    </LineChart>
+                      <YAxis stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} tickFormatter={moneyAxis} />
+                      <Tooltip
+                        cursor={false}
+                        content={({ active, payload, label }) => {
+                          if (active && payload && payload.length) {
+                            return (
+                              <div className="rounded-[var(--radius-md)] border p-2 text-xs" style={tooltipStyle}>
+                                {label} — {money(payload[0].value)}
+                              </div>
+                            );
+                          }
+                          return null;
+                        }}
+                      />
+                      <Bar dataKey="sales_revenue" fill="var(--success-500)" radius={[4, 4, 0, 0]} maxBarSize={48} />
+                    </BarChart>
                   </ResponsiveContainer>
                 </div>
               )}
