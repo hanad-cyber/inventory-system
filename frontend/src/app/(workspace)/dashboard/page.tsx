@@ -45,6 +45,7 @@ type DashboardData = {
       sales_revenue: string;
     }>;
   };
+  low_stock_products: LowStockProduct[];
 };
 
 type RevenuePoint = {
@@ -120,15 +121,12 @@ export default function DashboardPage() {
     setLoading(true);
     setError("");
     try {
-      const [dashboard, insights] = await Promise.all([
-        api.dashboardAnalytics({
-          ...range,
-          revenueGrouping,
-        }) as Promise<DashboardData>,
-        api.aiInsights(),
-      ]);
+      const dashboard = await api.dashboardAnalytics({
+        ...range,
+        revenueGrouping,
+      }) as DashboardData;
       setData(dashboard);
-      setLowStock(insights.low_stock);
+      setLowStock(dashboard.low_stock_products);
       setLastUpdated(new Date());
     } catch (err) {
       setError(getErrorMessage(err));

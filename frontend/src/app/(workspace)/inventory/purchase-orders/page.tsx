@@ -1179,7 +1179,7 @@ export default function PurchaseOrdersPage() {
                 <p className="mt-1 text-sm font-bold">{formatCurrency(viewOrder.ordered_total)}</p>
               </div>
               <div>
-                <p className="text-[10px] font-bold uppercase text-[var(--text-tertiary)]">Actual Received Cost</p>
+                <p className="text-[10px] font-bold uppercase text-[var(--text-tertiary)]">Actual Received Total</p>
                 <p className="mt-1 text-sm font-bold">{formatCurrency(viewOrder.actual_received_total)}</p>
               </div>
             </div>
@@ -1243,7 +1243,7 @@ export default function PurchaseOrdersPage() {
                     <p className="text-xs text-[var(--text-secondary)]">Each delivery keeps its own quantity and actual cost.</p>
                   </div>
                   <p className="text-xs font-semibold text-[var(--text-secondary)]">
-                    Actual received cost: {formatCurrency(viewOrder.actual_received_total)}
+                    Actual received total: {formatCurrency(viewOrder.actual_received_total)}
                   </p>
                 </div>
                 <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)]">

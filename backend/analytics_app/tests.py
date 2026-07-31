@@ -286,6 +286,36 @@ class AnalyticsTests(APITestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_dashboard_excludes_inactive_products_from_current_inventory_data(self):
+        inactive_product = Product.objects.create(
+            sku="SKU-ANA-INACTIVE",
+            name="Inactive Analytics Product",
+            unit="pcs",
+            selling_price=Decimal("8.00"),
+            reorder_level=Decimal("5"),
+            is_active=False,
+        )
+        inactive_balance = InventoryBalance.objects.get(product=inactive_product)
+        inactive_balance.quantity_on_hand = Decimal("2")
+        inactive_balance.save()
+
+        self.client.force_authenticate(self.manager)
+        response = self.client.get("/api/v1/analytics/dashboard")
+        product_response = self.client.get(
+            "/api/v1/analytics/dashboard",
+            {"product_id": str(inactive_product.id)},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["summary"]["total_products"], 1)
+        self.assertEqual(
+            Decimal(str(response.data["summary"]["current_stock"])),
+            Decimal("20"),
+        )
+        self.assertEqual(response.data["summary"]["low_stock_count"], 0)
+        self.assertEqual(response.data["low_stock_products"], [])
+        self.assertEqual(product_response.status_code, status.HTTP_400_BAD_REQUEST)
+
     def test_dashboard_revenue_graph_groups_hourly_and_matches_discounted_refunded_total(self):
         mogadishu = ZoneInfo("Africa/Mogadishu")
         first_sale, first_item = self.create_timed_sale(

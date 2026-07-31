@@ -50,6 +50,10 @@ test("revenue grouping follows preset and custom-range boundaries", () => {
     "month",
   );
   assert.equal(
+    getRevenueGrouping("custom", { startDate: "2026-07-30", endDate: "2026-07-30" }),
+    "hour",
+  );
+  assert.equal(
     getRevenueGrouping("custom", { startDate: "2026-01-01", endDate: "2026-03-31" }),
     "day",
   );

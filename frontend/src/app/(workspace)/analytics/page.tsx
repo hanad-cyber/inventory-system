@@ -5,6 +5,7 @@ import { Button, Card, SkeletonChart, SkeletonStatCard, StatCard } from "@/compo
 import { api } from "@/lib/api";
 import {
   getReportDateRange,
+  getRevenueGrouping,
   type ReportDatePreset,
   type ReportDateRange,
 } from "@/lib/report-date-ranges";
@@ -12,12 +13,11 @@ import { loadAllProductOptions } from "@/lib/report-products";
 import type { Product } from "@/lib/types";
 import { getErrorMessage } from "@/lib/types";
 import { BarChart3, Boxes, LineChart as LineChartIcon, PackageCheck, RefreshCw, RotateCcw, ShoppingCart, Wallet } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Bar,
   BarChart,
   CartesianGrid,
-  Legend,
   Line,
   LineChart,
   ResponsiveContainer,
@@ -37,6 +37,7 @@ type AnalyticsData = {
   charts: {
     sales_over_time: Array<{
       day: string;
+      x_label: string;
       units_sold: string;
       units_returned: string;
       net_units_sold: string;
@@ -78,9 +79,13 @@ export default function AnalyticsPage() {
   const [data, setData] = useState<AnalyticsData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const revenueGrouping = useMemo(
+    () => getRevenueGrouping(preset, range),
+    [preset, range],
+  );
 
   useEffect(() => {
-    void loadAllProductOptions()
+    void loadAllProductOptions(false)
       .then(setProducts)
       .catch((err) => setError(getErrorMessage(err)));
   }, []);
@@ -92,6 +97,7 @@ export default function AnalyticsPage() {
       const result = await api.dashboardAnalytics({
         ...range,
         productId: productId || undefined,
+        revenueGrouping,
       }) as AnalyticsData;
       setData(result);
     } catch (err) {
@@ -99,7 +105,7 @@ export default function AnalyticsPage() {
     } finally {
       setLoading(false);
     }
-  }, [productId, range]);
+  }, [productId, range, revenueGrouping]);
 
   useEffect(() => {
     void load();
@@ -197,7 +203,7 @@ export default function AnalyticsPage() {
               )}
             </Card>
 
-            <Card className="flex h-[380px] flex-col !p-6" title="Sales Over Time">
+            <Card className="flex h-[380px] flex-col !p-6" title="Units Sold Over Time">
               {data.charts.sales_over_time.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center text-center">
                   <LineChartIcon size={46} className="mb-3 text-[var(--gray-300)]" />
@@ -208,13 +214,31 @@ export default function AnalyticsPage() {
                   <ResponsiveContainer width="100%" height="100%">
                     <LineChart data={data.charts.sales_over_time} margin={{ top: 10, right: 10, left: -18, bottom: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border-subtle)" />
-                      <XAxis dataKey="day" stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} dy={10} />
-                      <YAxis yAxisId="units" stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} />
-                      <YAxis yAxisId="money" orientation="right" stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} tickFormatter={(value) => money(value)} />
-                      <Tooltip contentStyle={tooltipStyle} />
-                      <Legend />
-                      <Line yAxisId="units" type="monotone" dataKey="net_units_sold" name="Net Units" stroke="var(--info-500)" strokeWidth={3} dot={{ r: 4, fill: "var(--surface-card)" }} />
-                      <Line yAxisId="money" type="monotone" dataKey="sales_revenue" name="Revenue" stroke="var(--success-500)" strokeWidth={3} dot={{ r: 4, fill: "var(--surface-card)" }} />
+                      <XAxis dataKey="x_label" stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} dy={10} />
+                      <YAxis stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} tickFormatter={number} />
+                      <Tooltip contentStyle={tooltipStyle} formatter={(value) => [number(String(value)), "Net Units Sold"]} />
+                      <Line type="monotone" dataKey="net_units_sold" name="Net Units Sold" stroke="var(--info-500)" strokeWidth={3} dot={{ r: 4, fill: "var(--surface-card)" }} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+            </Card>
+
+            <Card className="flex h-[380px] flex-col !p-6" title="Revenue Over Time">
+              {data.charts.sales_over_time.length === 0 ? (
+                <div className="flex h-full flex-col items-center justify-center text-center">
+                  <LineChartIcon size={46} className="mb-3 text-[var(--gray-300)]" />
+                  <p className="text-sm font-medium text-[var(--text-secondary)]">No sales in this period.</p>
+                </div>
+              ) : (
+                <div className="mt-4 flex-1">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={data.charts.sales_over_time} margin={{ top: 10, right: 10, left: -18, bottom: 0 }}>
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border-subtle)" />
+                      <XAxis dataKey="x_label" stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} dy={10} />
+                      <YAxis stroke="var(--text-tertiary)" fontSize={12} tickLine={false} axisLine={false} tickFormatter={money} />
+                      <Tooltip contentStyle={tooltipStyle} formatter={(value) => [money(Number(value)), "Revenue"]} />
+                      <Line type="monotone" dataKey="sales_revenue" name="Revenue" stroke="var(--success-500)" strokeWidth={3} dot={{ r: 4, fill: "var(--surface-card)" }} />
                     </LineChart>
                   </ResponsiveContainer>
                 </div>

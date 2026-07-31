@@ -120,5 +120,8 @@ export function getRevenueGrouping(
   const start = asUtcDate(range.startDate);
   const end = asUtcDate(range.endDate);
   const days = Math.floor((end.getTime() - start.getTime()) / 86_400_000) + 1;
+  if (days === 1) {
+    return "hour";
+  }
   return days <= 90 ? "day" : "month";
 }

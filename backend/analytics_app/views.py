@@ -42,9 +42,9 @@ class DashboardAnalyticsView(APIView):
         product_id = request.query_params.get("product_id")
         if product_id:
             try:
-                product = Product.objects.get(id=product_id)
+                product = Product.objects.get(id=product_id, is_active=True)
             except (Product.DoesNotExist, ValueError):
-                raise exceptions.ValidationError({"product_id": "Select a valid product."})
+                raise exceptions.ValidationError({"product_id": "Select an active product."})
 
         revenue_grouping = request.query_params.get("revenue_grouping", "day")
         if revenue_grouping not in REVENUE_GROUPINGS:
@@ -52,11 +52,13 @@ class DashboardAnalyticsView(APIView):
                 {"revenue_grouping": "Use hour, day or month."}
             )
 
-        inventory_qs = InventoryBalance.objects.select_related("product")
+        inventory_qs = InventoryBalance.objects.select_related("product").filter(
+            product__is_active=True
+        )
         if product is not None:
             inventory_qs = inventory_qs.filter(product=product)
 
-        total_products = Product.objects.count()
+        total_products = Product.objects.filter(is_active=True).count()
         low_stock_count = inventory_qs.filter(
             quantity_on_hand__lte=F("product__reorder_level")
         ).count()
@@ -114,6 +116,18 @@ class DashboardAnalyticsView(APIView):
                 "total_revenue": activity_summary["sales_revenue"],
                 "total_revenue_30d": activity_summary["sales_revenue"],
             },
+            "low_stock_products": list(
+                inventory_qs.filter(
+                    quantity_on_hand__lte=F("product__reorder_level")
+                )
+                .values(
+                    "product_id",
+                    "product__sku",
+                    "product__name",
+                    "quantity_on_hand",
+                    "product__reorder_level",
+                )[:25]
+            ),
             "charts": {
                 "revenue_trend": revenue_trend,
                 "sales_over_time": activity["sales_over_time"],

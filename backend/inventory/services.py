@@ -78,6 +78,9 @@ def apply_stock_movement(
     approved_by=None,
     allow_negative=False,
 ):
+    # Lock fresh product and balance data so simultaneous receipts use current stock and cost.
+    product = Product.objects.select_for_update().get(pk=product.pk)
+
     if product.requires_serial_number and not _is_whole_number(qty_delta):
         raise exceptions.ValidationError({"detail": f"{product.sku} requires whole-number stock movements."})
 

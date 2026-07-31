@@ -341,6 +341,15 @@ class PurchaseOrderReliabilityTests(APITestCase):
         existing.refresh_from_db()
         self.assertEqual(existing.order_no, "LEGACY-PO-ABC")
 
+    def test_existing_purchase_order_can_be_opened(self):
+        created = self.create_order()
+
+        response = self.client.get(f"/api/v1/purchase-orders/{created.data['id']}")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["id"], created.data["id"])
+        self.assertEqual(response.data["lines"][0]["unit_cost"], "12.50")
+
     def test_removing_draft_item_persists_after_refresh(self):
         created = self.create_order(
             lines=[

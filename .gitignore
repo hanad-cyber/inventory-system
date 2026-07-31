@@ -11,7 +11,11 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
-db.sqlite3
+# Local SQLite database files
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-shm
+*.sqlite3-wal
 media/
 staticfiles/
 private_backups/

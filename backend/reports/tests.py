@@ -167,6 +167,41 @@ class ReportsTests(APITestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_sales_report_keeps_archived_product_history(self):
+        archived_product = Product.objects.create(
+            sku="SKU-RPT-ARCHIVED",
+            name="Archived Report Product",
+            unit="pcs",
+            selling_price=Decimal("9.00"),
+            is_active=False,
+        )
+        archived_sale = Sale.objects.create(
+            receipt_no="R-ARCHIVED-001",
+            cashier=self.manager,
+            status=SaleStatus.PAID,
+            subtotal=Decimal("9.00"),
+            tax=Decimal("0.00"),
+            discount=Decimal("0.00"),
+            total=Decimal("9.00"),
+            paid_total=Decimal("9.00"),
+        )
+        SaleItem.objects.create(
+            sale=archived_sale,
+            product=archived_product,
+            qty=Decimal("1"),
+            unit_price=Decimal("9.00"),
+            line_total=Decimal("9.00"),
+        )
+
+        self.client.force_authenticate(self.manager)
+        response = self.client.get(
+            "/api/v1/reports/sales",
+            {"output": "csv", "product_id": str(archived_product.id)},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn(archived_product.sku, response.content.decode("utf-8"))
+
     def test_stock_report_filters_the_same_product_in_csv_and_pdf(self):
         other_product = Product.objects.create(
             sku="SKU-STOCK-B",
