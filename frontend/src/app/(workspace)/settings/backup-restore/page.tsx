@@ -2,6 +2,7 @@
 
 import { Badge, Button, Card, Skeleton, useToast } from "@/components/ui";
 import { api, type BackupPolicy, type BackupRecord, type BackupValidationResult } from "@/lib/api";
+import { selectedBackupFileDetails, shouldClearSelectedBackupFile } from "@/lib/backup-validation-utils";
 import {
   AlertTriangle,
   ArchiveRestore,
@@ -43,7 +44,7 @@ function downloadBlob(blob: Blob, filename: string) {
   document.body.appendChild(link);
   link.click();
   link.remove();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
 }
 
 const restoreSteps = [
@@ -63,6 +64,8 @@ export default function BackupRestorePage() {
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [validating, setValidating] = useState(false);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [showAllBackups, setShowAllBackups] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -106,22 +109,50 @@ export default function BackupRestorePage() {
     }
   }
 
-  async function handleValidateFile(file: File) {
+  async function handleClearFailedBackups() {
+    if (!window.confirm("Remove all failed backup records and any remaining package files?")) return;
+    try {
+      const result = await api.clearFailedBackups();
+      setBackups((current) => current.filter((record) => record.status !== "failed"));
+      addToast("success", `Cleared ${result.deleted_records} failed backup record(s).`);
+    } catch (err) {
+      addToast("error", err instanceof Error ? err.message : "Could not clear failed backups.");
+    }
+  }
+
+  function clearSelectedFile() {
+    setSelectedFile(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  }
+
+  async function handleValidateFile() {
+    if (!selectedFile) {
+      return;
+    }
+
     setValidating(true);
     setValidation(null);
     try {
-      const result = await api.validateBackup(file);
+      const result = await api.validateBackup(selectedFile);
       setValidation(result);
       addToast("success", "Backup package is valid.");
+      if (shouldClearSelectedBackupFile(true)) {
+        clearSelectedFile();
+      }
     } catch (err) {
       addToast("error", err instanceof Error ? err.message : "Validation failed.");
     } finally {
       setValidating(false);
-      if (fileInputRef.current) {
-        fileInputRef.current.value = "";
-      }
     }
   }
+
+  const selectedFileDetails = selectedBackupFileDetails(selectedFile);
+  const successfulBackups = backups.filter((record) => record.status === "completed");
+  const failedBackups = backups.filter((record) => record.status === "failed");
+  const visibleBackups = showAllBackups ? successfulBackups : successfulBackups.slice(0, 5);
+  const storageUsed = successfulBackups.reduce((total, record) => total + record.size_bytes, 0);
 
   return (
     <div className="max-w-7xl space-y-5 pb-10">
@@ -161,9 +192,18 @@ export default function BackupRestorePage() {
             </Button>
             <Button
               variant="secondary"
-              icon={validating ? <Loader2 size={16} className="animate-spin" /> : <Upload size={16} />}
+              icon={<Upload size={16} />}
               disabled={validating}
               onClick={() => fileInputRef.current?.click()}
+            >
+              Choose ZIP
+            </Button>
+            <Button
+              variant="secondary"
+              icon={validating ? <Loader2 size={16} className="animate-spin" /> : <ShieldCheck size={16} />}
+              loading={validating}
+              disabled={!selectedFile || validating}
+              onClick={() => void handleValidateFile()}
             >
               Validate Package
             </Button>
@@ -174,7 +214,10 @@ export default function BackupRestorePage() {
               className="hidden"
               onChange={(event) => {
                 const file = event.target.files?.[0];
-                if (file) void handleValidateFile(file);
+                if (file) {
+                  setSelectedFile(file);
+                  setValidation(null);
+                }
               }}
             />
           </div>
@@ -206,43 +249,43 @@ export default function BackupRestorePage() {
           <p className="mt-3 text-xs font-bold uppercase" style={{ color: "var(--text-tertiary)" }}>
             Latest Backup
           </p>
-          <p className="mt-1 text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
+          <div className="mt-1 text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
             {loading ? <Skeleton className="h-4 w-32" /> : formatDate(policy?.latest_backup_at)}
-          </p>
+          </div>
         </Card>
         <Card className="!p-4">
           <HardDrive size={18} style={{ color: "var(--info-600)" }} />
           <p className="mt-3 text-xs font-bold uppercase" style={{ color: "var(--text-tertiary)" }}>
             Stored Packages
           </p>
-          <p className="mt-1 text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
-            {loading ? <Skeleton className="h-4 w-20" /> : backups.length}
-          </p>
+          <div className="mt-1 text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
+            {loading ? <Skeleton className="h-4 w-20" /> : successfulBackups.length}
+          </div>
         </Card>
         <Card className="!p-4">
           <CalendarClock size={18} style={{ color: "var(--success-600)" }} />
           <p className="mt-3 text-xs font-bold uppercase" style={{ color: "var(--text-tertiary)" }}>
             Retention
           </p>
-          <p className="mt-1 text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
+          <div className="mt-1 text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
             {loading || !policy ? <Skeleton className="h-4 w-28" /> : `${policy.retention.daily}/${policy.retention.weekly}/${policy.retention.monthly}`}
-          </p>
+          </div>
         </Card>
         <Card className="!p-4">
           <ShieldCheck size={18} style={{ color: "var(--warning-600)" }} />
           <p className="mt-3 text-xs font-bold uppercase" style={{ color: "var(--text-tertiary)" }}>
-            Integrity
+            Storage used
           </p>
-          <p className="mt-1 text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
-            Manifest + SHA-256
-          </p>
+          <div className="mt-1 text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
+            {loading ? <Skeleton className="h-4 w-20" /> : formatBytes(storageUsed)}
+          </div>
         </Card>
       </section>
 
       <section className="grid gap-5 xl:grid-cols-[1.35fr_0.65fr]">
         <Card
-          title="Backup Packages"
-          subtitle="Download a copy after every successful backup and store it on a second device or cloud vault."
+          title="Recent Backups"
+          subtitle="The newest five successful packages are shown first."
           action={
             <Button variant="ghost" size="sm" icon={<RefreshCcw size={15} />} onClick={() => void loadBackups()}>
               Refresh
@@ -264,8 +307,8 @@ export default function BackupRestorePage() {
                   <Skeleton className="h-10 w-full" />
                   <Skeleton className="h-10 w-full" />
                 </div>
-              ) : backups.length ? (
-                backups.map((record) => (
+              ) : visibleBackups.length ? (
+                visibleBackups.map((record) => (
                   <div
                     key={record.id}
                     className="grid grid-cols-[1.2fr_0.7fr_0.7fr_0.9fr_auto] items-center gap-3 border-b px-4 py-3 last:border-b-0"
@@ -313,10 +356,35 @@ export default function BackupRestorePage() {
               )}
             </div>
           </div>
+          {successfulBackups.length > 5 && (
+            <Button variant="ghost" size="sm" className="mt-3" onClick={() => setShowAllBackups((current) => !current)}>
+              {showAllBackups ? "Show recent backups" : `View all backups (${successfulBackups.length})`}
+            </Button>
+          )}
+          {failedBackups.length > 0 && (
+            <div className="mt-4 rounded-[var(--radius-md)] border p-3" style={{ borderColor: "var(--danger-200)", background: "var(--danger-50)" }}>
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-semibold" style={{ color: "var(--danger-800)" }}>Failed backups: {failedBackups.length}</p>
+                  <p className="text-xs" style={{ color: "var(--danger-700)" }}>Failed records are removed automatically after one day.</p>
+                </div>
+                <Button variant="ghost" size="sm" onClick={() => void handleClearFailedBackups()}>Clear failed backups</Button>
+              </div>
+            </div>
+          )}
         </Card>
 
         <div className="space-y-5">
           <Card title="Validation Result" subtitle="Use this before any restore drill.">
+            {selectedFileDetails && (
+              <div className="mb-4 flex items-center justify-between gap-3 rounded-[var(--radius-md)] border px-3 py-2" style={{ borderColor: "var(--border-default)", background: "var(--gray-50)" }}>
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-semibold" style={{ color: "var(--text-primary)" }}>{selectedFileDetails.name}</p>
+                  <p className="text-xs" style={{ color: "var(--text-secondary)" }}>{formatBytes(selectedFileDetails.size)}</p>
+                </div>
+                <Button variant="ghost" size="sm" disabled={validating} onClick={clearSelectedFile}>Remove</Button>
+              </div>
+            )}
             {validation ? (
               <div className="space-y-3">
                 <div className="flex items-center gap-2">
@@ -352,7 +420,10 @@ export default function BackupRestorePage() {
             )}
           </Card>
 
-          <Card title="Restore Guardrails" subtitle="Live restore is deliberately gated.">
+          <details className="rounded-[var(--radius-md)] border p-3" style={{ borderColor: "var(--border-default)" }}>
+            <summary className="cursor-pointer text-sm font-semibold" style={{ color: "var(--text-primary)" }}>Advanced details</summary>
+            <div className="mt-3">
+          <Card title="Restore Guardrails" subtitle="Manifest, SHA-256, and restore controls.">
             <div className="space-y-2">
               {restoreSteps.map((step, index) => (
                 <div key={step} className="flex items-center gap-3">
@@ -374,6 +445,8 @@ export default function BackupRestorePage() {
               </div>
             </div>
           </Card>
+            </div>
+          </details>
         </div>
       </section>
     </div>

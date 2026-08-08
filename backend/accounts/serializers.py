@@ -43,7 +43,6 @@ class UserSerializer(serializers.ModelSerializer):
         fields = (
             "id",
             "email",
-            "username",
             "first_name",
             "last_name",
             "role",
@@ -71,23 +70,24 @@ class UserSerializer(serializers.ModelSerializer):
 
 class UserCreateSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True)
+    password_confirm = serializers.CharField(write_only=True)
     cashier_pin = serializers.CharField(write_only=True, required=False, allow_blank=True)
-    approval_pin = serializers.CharField(write_only=True, required=False, allow_blank=True)
+    cashier_pin_confirm = serializers.CharField(write_only=True, required=False, allow_blank=True)
 
     class Meta:
         model = User
         fields = (
             "id",
             "email",
-            "username",
             "first_name",
             "last_name",
             "role",
             "is_active",
             "profile_image",
             "password",
+            "password_confirm",
             "cashier_pin",
-            "approval_pin",
+            "cashier_pin_confirm",
         )
         read_only_fields = ("id",)
 
@@ -101,28 +101,21 @@ class UserCreateSerializer(serializers.ModelSerializer):
     def validate_cashier_pin(self, value):
         return validate_cashier_pin_value(value)
 
-    def validate_approval_pin(self, value):
-        return validate_approval_pin_value(value)
-
     def validate(self, attrs):
         role = attrs.get("role", UserRole.CLERK)
         cashier_pin = attrs.get("cashier_pin", "")
-        approval_pin = attrs.get("approval_pin", "")
+        pin_confirm = attrs.get("cashier_pin_confirm", "")
         errors = {}
 
         if role == UserRole.CASHIER:
             if not cashier_pin:
-                errors["cashier_pin"] = "Cashier accounts require a cashier PIN."
-            if approval_pin:
-                errors["approval_pin"] = "Only manager accounts can have an approval PIN."
+                errors["cashier_pin"] = "PIN is required."
+            elif cashier_pin != pin_confirm:
+                errors["cashier_pin_confirm"] = "PINs do not match."
         elif cashier_pin:
             errors["cashier_pin"] = "Only cashier accounts can have a cashier PIN."
-
-        if role == UserRole.MANAGER:
-            if not approval_pin:
-                errors["approval_pin"] = "Manager accounts require an approval PIN."
-        elif approval_pin:
-            errors["approval_pin"] = "Only manager accounts can have an approval PIN."
+        if attrs["password"] != attrs["password_confirm"]:
+            errors["password_confirm"] = "Passwords do not match."
 
         if errors:
             raise serializers.ValidationError(errors)
@@ -130,110 +123,68 @@ class UserCreateSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         pin = validated_data.pop("cashier_pin", "")
-        approval_pin = validated_data.pop("approval_pin", "")
+        validated_data.pop("cashier_pin_confirm", None)
+        validated_data.pop("password_confirm", None)
         password = validated_data.pop("password")
         user = User(**validated_data)
         user.set_password(password)
         if pin:
             user.cashier_pin_hash = make_password(pin)
-        if approval_pin:
-            user.approval_pin_hash = make_password(approval_pin)
         user.save()
         return user
 
 
 class UserUpdateSerializer(serializers.ModelSerializer):
-    password = serializers.CharField(write_only=True, required=False)
-    cashier_pin = serializers.CharField(write_only=True, required=False, allow_blank=True)
-    approval_pin = serializers.CharField(write_only=True, required=False, allow_blank=True)
-
     class Meta:
         model = User
         fields = (
             "email",
-            "username",
             "first_name",
             "last_name",
             "role",
             "is_active",
             "profile_image",
-            "password",
-            "cashier_pin",
-            "approval_pin",
         )
 
     def validate_profile_image(self, value):
         return validate_profile_image_file(value)
 
-    def validate_password(self, value):
-        validate_password(value)
-        return value
-
-    def validate_cashier_pin(self, value):
-        return validate_cashier_pin_value(value)
-
-    def validate_approval_pin(self, value):
-        return validate_approval_pin_value(value)
-
-    def validate(self, attrs):
-        instance = self.instance
-        role = attrs.get("role", instance.role)
-        cashier_pin_provided = "cashier_pin" in attrs
-        approval_pin_provided = "approval_pin" in attrs
-        cashier_pin = attrs.get("cashier_pin", "")
-        approval_pin = attrs.get("approval_pin", "")
-        errors = {}
-
-        if role == UserRole.CASHIER:
-            effective_cashier_pin = cashier_pin if cashier_pin_provided else instance.cashier_pin_hash
-            if not effective_cashier_pin:
-                errors["cashier_pin"] = "Cashier accounts require a cashier PIN."
-            if approval_pin:
-                errors["approval_pin"] = "Only manager accounts can have an approval PIN."
-        elif cashier_pin:
-            errors["cashier_pin"] = "Only cashier accounts can have a cashier PIN."
-
-        if role == UserRole.MANAGER:
-            # Existing legacy managers are allowed to be edited without a PIN,
-            # but every new manager or role transition must configure one.
-            effective_approval_pin = approval_pin if approval_pin_provided else instance.approval_pin_hash
-            if instance.role != UserRole.MANAGER and not effective_approval_pin:
-                errors["approval_pin"] = "Manager accounts require an approval PIN."
-        elif approval_pin:
-            errors["approval_pin"] = "Only manager accounts can have an approval PIN."
-
-        if errors:
-            raise serializers.ValidationError(errors)
-        return attrs
-
     def update(self, instance, validated_data):
-        pin = validated_data.pop("cashier_pin", None)
-        approval_pin = validated_data.pop("approval_pin", None)
-        password = validated_data.pop("password", None)
         target_role = validated_data.get("role", instance.role)
 
         with transaction.atomic():
             for field, value in validated_data.items():
                 setattr(instance, field, value)
 
-            if password:
-                validate_password(password, user=instance)
-                instance.set_password(password)
-
-            if target_role == UserRole.CASHIER:
-                if pin:
-                    instance.cashier_pin_hash = make_password(pin)
-                instance.approval_pin_hash = None
-            elif target_role == UserRole.MANAGER:
+            if target_role != UserRole.CASHIER:
                 instance.cashier_pin_hash = None
-                if approval_pin:
-                    instance.approval_pin_hash = make_password(approval_pin)
-            else:
-                instance.cashier_pin_hash = None
-                instance.approval_pin_hash = None
 
             instance.save()
         return instance
+
+
+class PasswordResetSerializer(serializers.Serializer):
+    password = serializers.CharField(write_only=True, trim_whitespace=False)
+    password_confirm = serializers.CharField(write_only=True, trim_whitespace=False)
+
+    def validate(self, attrs):
+        if attrs["password"] != attrs["password_confirm"]:
+            raise serializers.ValidationError({"password_confirm": "Passwords do not match."})
+        validate_password(attrs["password"], user=self.context["user"])
+        return attrs
+
+
+class CashierPinResetSerializer(serializers.Serializer):
+    pin = serializers.CharField(write_only=True)
+    pin_confirm = serializers.CharField(write_only=True)
+
+    def validate_pin(self, value):
+        return validate_cashier_pin_value(value)
+
+    def validate(self, attrs):
+        if attrs["pin"] != attrs["pin_confirm"]:
+            raise serializers.ValidationError({"pin_confirm": "PINs do not match."})
+        return attrs
 
 
 class LoginSerializer(serializers.Serializer):

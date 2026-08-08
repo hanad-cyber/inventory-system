@@ -33,6 +33,9 @@ CSRF_TRUSTED_ORIGINS = _split_csv_env(
     "http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001",
 )
 CORS_ALLOW_CREDENTIALS = True
+# Read-only credential used by the n8n daily administration summary workflow.
+# It deliberately has no relationship to a staff user or frontend session.
+N8N_DAILY_ADMIN_SUMMARY_TOKEN = os.getenv("N8N_DAILY_ADMIN_SUMMARY_TOKEN", "")
 
 
 def _looks_like_weak_secret(value: str) -> bool:
@@ -147,6 +150,7 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
 BACKUP_ROOT = Path(os.getenv("BACKUP_ROOT", BASE_DIR / "private_backups"))
+N8N_NIGHTLY_BACKUP_TOKEN = os.getenv("N8N_NIGHTLY_BACKUP_TOKEN", "")
 BACKUP_RETENTION_DAILY = int(os.getenv("BACKUP_RETENTION_DAILY", "7"))
 BACKUP_RETENTION_WEEKLY = int(os.getenv("BACKUP_RETENTION_WEEKLY", "4"))
 BACKUP_RETENTION_MONTHLY = int(os.getenv("BACKUP_RETENTION_MONTHLY", "12"))
@@ -199,6 +203,7 @@ POS_SESSION_COOKIE_PATH = "/api/v1/"
 POS_SESSION_IDLE_TIMEOUT_SECONDS = int(os.getenv("POS_SESSION_IDLE_TIMEOUT_SECONDS", "300"))
 POS_SESSION_MAX_AGE_SECONDS = int(os.getenv("POS_SESSION_MAX_AGE_SECONDS", "43200"))
 DISCOUNT_APPROVAL_TTL_SECONDS = int(os.getenv("DISCOUNT_APPROVAL_TTL_SECONDS", "120"))
+DISCOUNT_REQUEST_TTL_SECONDS = int(os.getenv("DISCOUNT_REQUEST_TTL_SECONDS", "600"))
 # PIN failures are stored on the User row, so these limits apply across every
 # worker and deployment replica. Keep the defaults deliberately conservative:
 # five failures lock that account's PIN factor for fifteen minutes.
@@ -210,6 +215,8 @@ if POS_SESSION_IDLE_TIMEOUT_SECONDS > POS_SESSION_MAX_AGE_SECONDS:
     raise ImproperlyConfigured("POS session idle timeout cannot exceed its maximum age.")
 if DISCOUNT_APPROVAL_TTL_SECONDS <= 0:
     raise ImproperlyConfigured("Discount approval TTL must be positive.")
+if DISCOUNT_REQUEST_TTL_SECONDS <= 0:
+    raise ImproperlyConfigured("Discount request TTL must be positive.")
 if PIN_FAILURE_LIMIT <= 0 or PIN_LOCKOUT_SECONDS <= 0:
     raise ImproperlyConfigured("PIN lockout settings must be positive.")
 

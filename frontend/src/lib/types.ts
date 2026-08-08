@@ -49,6 +49,19 @@ export type Movement = {
   created_at: string;
   product_name?: string;
   product_sku?: string;
+  unit_cost?: string | null;
+  reference_type?: string;
+  reference_id?: string | null;
+  reference_note?: string;
+  performed_by?: string;
+  performed_by_name?: string | null;
+  approved_by?: string | null;
+  approved_by_name?: string | null;
+  movement_label?: string;
+  source?: string;
+  business_reference?: string | null;
+  previous_stock?: string | null;
+  new_stock?: string | null;
 };
 
 export type AdjustmentStatus = "pending" | "approved" | "rejected";
@@ -59,6 +72,7 @@ export type Adjustment = {
   product_name?: string;
   delta_qty: string;
   reason: string;
+  note?: string;
   status: AdjustmentStatus;
   requested_by?: string;
   requested_by_email?: string;
@@ -69,7 +83,7 @@ export type Adjustment = {
   created_at: string;
 };
 
-export type StockTakeStatus = "draft" | "in_progress" | "completed" | "cancelled";
+export type StockTakeStatus = "draft" | "in_progress" | "pending_review" | "completed" | "cancelled";
 
 export type StockTakeLine = {
   id: string;
@@ -96,6 +110,10 @@ export type StockTakeSession = {
   created_by_email?: string | null;
   completed_by?: string | null;
   completed_by_email?: string | null;
+  reviewed_by?: string | null;
+  reviewed_by_email?: string | null;
+  reviewed_at?: string | null;
+  review_note?: string;
   line_count: number;
   counted_line_count: number;
   remaining_line_count: number;
@@ -108,7 +126,7 @@ export type StockTakeSession = {
   lines?: StockTakeLine[];
 };
 
-export type PurchaseOrderStatus = "draft" | "ordered" | "partially_received" | "received" | "cancelled";
+export type PurchaseOrderStatus = "draft" | "pending_approval" | "rejected" | "ordered" | "partially_received" | "received" | "cancelled";
 
 export type PurchaseOrderLine = {
   id: string;
@@ -150,6 +168,13 @@ export type PurchaseOrder = {
   created_by?: string;
   created_by_email?: string | null;
   submitted_at?: string | null;
+  approved_by?: string | null;
+  approved_by_email?: string | null;
+  approved_at?: string | null;
+  rejected_by?: string | null;
+  rejected_by_email?: string | null;
+  rejected_at?: string | null;
+  rejection_reason?: string;
   received_at?: string | null;
   cancelled_at?: string | null;
   cancelled_by?: string | null;
@@ -186,6 +211,7 @@ export type ProductOption = {
   sku: string;
   name: string;
   selling_price: string;
+  avg_cost?: string;
   quantity_on_hand?: string;
   is_active?: boolean;
   requires_serial_number?: boolean;
@@ -211,6 +237,9 @@ export type AISignal = {
 
 // Utility
 export function getErrorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  return "An unexpected error occurred";
+  if (err instanceof Error) {
+    const message = err.message.trim();
+    if (message && !/\b(traceback|exception|stack trace|sql|database error|internal server error|request failed|http \d{3}|at \/|file \/)\b/i.test(message) && message.length <= 300) return message;
+  }
+  return "Something went wrong. Please try again.";
 }

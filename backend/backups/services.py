@@ -1,10 +1,10 @@
 import hashlib
 import json
 import logging
-import tempfile
+import os
 import uuid
 import zipfile
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
 from pathlib import Path, PurePosixPath
 
 from django.apps import apps
@@ -31,6 +31,9 @@ INCLUDED_APP_LABELS = {
     "reports",
 }
 ZIP_MAX_MEMBER_COUNT = 50000
+ZIP_SIGNATURES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+SUCCESSFUL_BACKUP_RETENTION_DAYS = 14
+FAILED_BACKUP_RETENTION_DAYS = 1
 
 
 def get_backup_root() -> Path:
@@ -49,6 +52,72 @@ def get_backup_file_path(record: BackupRecord) -> Path:
     if not path.exists():
         raise exceptions.NotFound("Backup file no longer exists on disk.")
     return path
+
+
+def cleanup_backup_records(*, now=None, dry_run=False, actor=None, clear_all_failed=False):
+    """Safely remove expired backup records and their private package files."""
+    now = now or timezone.now()
+    newest_successful = BackupRecord.objects.filter(status=BackupRecord.Status.COMPLETED).order_by("-created_at").first()
+    expired_successful = BackupRecord.objects.filter(
+        status=BackupRecord.Status.COMPLETED,
+        created_at__lt=now - timedelta(days=SUCCESSFUL_BACKUP_RETENTION_DAYS),
+    )
+    if newest_successful:
+        expired_successful = expired_successful.exclude(id=newest_successful.id)
+    failed_records = BackupRecord.objects.filter(status=BackupRecord.Status.FAILED)
+    if not clear_all_failed:
+        failed_records = failed_records.filter(created_at__lt=now - timedelta(days=FAILED_BACKUP_RETENTION_DAYS))
+
+    summary = {"deleted_files": 0, "deleted_records": 0, "recovered_bytes": 0, "would_delete": [], "retained_newest_backup": str(newest_successful.id) if newest_successful else None}
+    for record in list(expired_successful) + list(failed_records):
+        # Running backups are never candidates; an already-open download keeps
+        # its file handle, and deletion is abandoned if the filesystem rejects it.
+        try:
+            path = get_backup_file_path(record)
+        except (exceptions.NotFound, exceptions.ValidationError):
+            path = None
+        size = path.stat().st_size if path and path.exists() else 0
+        if dry_run:
+            summary["would_delete"].append(record.filename or str(record.id))
+            summary["recovered_bytes"] += size
+            continue
+        try:
+            if path and path.exists():
+                path.unlink()
+                summary["deleted_files"] += 1
+                summary["recovered_bytes"] += size
+        except OSError:
+            logger.warning("Skipped cleanup of backup currently in use: %s", record.id)
+            continue
+        record.delete()
+        summary["deleted_records"] += 1
+
+    # A failed creation removes its own temporary archive immediately. This
+    # sweep handles only orphaned leftovers and never runs while a creation is
+    # represented by a running record.
+    if not BackupRecord.objects.filter(status=BackupRecord.Status.RUNNING).exists():
+        for temporary_path in get_backup_root().glob(".*.partial"):
+            if dry_run:
+                summary["would_delete"].append(temporary_path.name)
+                summary["recovered_bytes"] += temporary_path.stat().st_size
+                continue
+            try:
+                size = temporary_path.stat().st_size
+                temporary_path.unlink()
+                summary["deleted_files"] += 1
+                summary["recovered_bytes"] += size
+            except OSError:
+                logger.warning("Skipped cleanup of temporary backup in use: %s", temporary_path)
+
+    if summary["deleted_records"] or dry_run:
+        log_audit(
+            actor,
+            "backup_cleanup",
+            "BackupRecord",
+            None,
+            {**summary, "dry_run": dry_run, "retention_days": SUCCESSFUL_BACKUP_RETENTION_DAYS},
+        )
+    return summary
 
 
 def _serializable_models():
@@ -92,6 +161,23 @@ def _zip_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _file_sha256(path: Path) -> str:
+    return _zip_sha256(path)
+
+
+def _zip_has_valid_signature(path: Path) -> bool:
+    with path.open("rb") as handle:
+        return handle.read(4) in ZIP_SIGNATURES
+
+
+def _hash_archive_member(archive: zipfile.ZipFile, name: str) -> str:
+    digest = hashlib.sha256()
+    with archive.open(name) as member:
+        for chunk in iter(lambda: member.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def create_backup(*, created_by=None, backup_type=BackupRecord.BackupType.MANUAL) -> BackupRecord:
     root = get_backup_root()
     record = BackupRecord.objects.create(created_by=created_by, backup_type=backup_type)
@@ -99,10 +185,16 @@ def create_backup(*, created_by=None, backup_type=BackupRecord.BackupType.MANUAL
     filename = f"inventory-backup-{backup_type}-{timestamp}-{str(record.id)[:8]}.zip"
     relative_path = filename
     output_path = root / filename
+    temporary_output_path = root / f".{filename}.{uuid.uuid4().hex}.partial"
 
     try:
         database_payload, object_count, model_counts = _database_payload()
         media_files = list(_iter_media_files() or [])
+        database_payload_bytes = json.dumps(
+            database_payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
         manifest = {
             "format": "alraxma-inventory-backup",
             "version": BACKUP_FORMAT_VERSION,
@@ -115,20 +207,28 @@ def create_backup(*, created_by=None, backup_type=BackupRecord.BackupType.MANUAL
             "media_file_count": len(media_files),
             "restore_enabled": bool(settings.BACKUP_RESTORE_ENABLED),
             "contains_sensitive_data": True,
+            "checksums_file": "checksums.json",
         }
 
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, suffix=".json") as db_temp:
-            json.dump(database_payload, db_temp, ensure_ascii=False, separators=(",", ":"))
-            database_json_path = Path(db_temp.name)
+        checksums = {"database.json": hashlib.sha256(database_payload_bytes).hexdigest()}
+        with zipfile.ZipFile(temporary_output_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+            archive.writestr("database.json", database_payload_bytes)
+            for media_file, relative_media_path in media_files:
+                archive_name = f"media/{relative_media_path}"
+                checksums[archive_name] = _file_sha256(media_file)
+                archive.write(media_file, archive_name)
+            archive.writestr(
+                "checksums.json",
+                json.dumps({"algorithm": "sha256", "files": checksums}, ensure_ascii=False, indent=2),
+            )
 
-        try:
-            with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-                archive.write(database_json_path, "database.json")
-                for media_file, relative_media_path in media_files:
-                    archive.write(media_file, f"media/{relative_media_path}")
-        finally:
-            database_json_path.unlink(missing_ok=True)
+        # The final archive must be readable and internally consistent before it
+        # receives its public filename or is marked as completed in the database.
+        if not _zip_has_valid_signature(temporary_output_path):
+            raise RuntimeError("Backup package was created without a valid ZIP signature.")
+        validate_backup_package(temporary_output_path)
+        os.replace(temporary_output_path, output_path)
 
         record.filename = filename
         record.storage_path = relative_path
@@ -172,6 +272,7 @@ def create_backup(*, created_by=None, backup_type=BackupRecord.BackupType.MANUAL
         record.completed_at = timezone.now()
         record.save(update_fields=["status", "error_message", "completed_at"])
         log_audit(created_by, "backup_failed", "BackupRecord", record.id, {"error": str(exc)})
+        temporary_output_path.unlink(missing_ok=True)
         if output_path.exists():
             output_path.unlink()
         raise
@@ -208,8 +309,12 @@ def validate_backup_package(source) -> dict:
                 raise exceptions.ValidationError({"detail": "Backup package has too many files."})
             if any(_unsafe_zip_name(name) for name in names):
                 raise exceptions.ValidationError({"detail": "Backup package contains unsafe file paths."})
-            if "manifest.json" not in names or "database.json" not in names:
-                raise exceptions.ValidationError({"detail": "Backup package must include manifest.json and database.json."})
+            required_entries = {"manifest.json", "database.json", "checksums.json"}
+            missing_entries = sorted(required_entries.difference(names))
+            if missing_entries:
+                raise exceptions.ValidationError(
+                    {"detail": f"Backup package is incomplete: missing {', '.join(missing_entries)}."}
+                )
 
             bad_member = archive.testzip()
             if bad_member:
@@ -219,6 +324,27 @@ def validate_backup_package(source) -> dict:
                 manifest = json.load(manifest_handle)
             with archive.open("database.json") as database_handle:
                 database_payload = json.load(database_handle)
+            with archive.open("checksums.json") as checksums_handle:
+                checksum_manifest = json.load(checksums_handle)
+
+            declared_checksums = checksum_manifest.get("files") if isinstance(checksum_manifest, dict) else None
+            if (
+                not isinstance(checksum_manifest, dict)
+                or checksum_manifest.get("algorithm") != "sha256"
+                or not isinstance(declared_checksums, dict)
+            ):
+                raise exceptions.ValidationError({"detail": "Backup checksums are invalid."})
+
+            protected_entries = [
+                "database.json",
+                *[name for name in names if name.startswith("media/") and not name.endswith("/")],
+            ]
+            if set(declared_checksums) != set(protected_entries):
+                raise exceptions.ValidationError({"detail": "Backup checksums do not match the package contents."})
+            for name in protected_entries:
+                expected_checksum = declared_checksums.get(name)
+                if not isinstance(expected_checksum, str) or _hash_archive_member(archive, name) != expected_checksum:
+                    raise exceptions.ValidationError({"detail": f"Backup package checksum failed for {name}."})
     except zipfile.BadZipFile as exc:
         raise exceptions.ValidationError({"detail": "Uploaded file is not a valid backup zip package."}) from exc
     finally:

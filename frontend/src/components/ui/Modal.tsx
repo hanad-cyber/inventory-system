@@ -65,6 +65,15 @@ export function Modal({
     };
   }, [open, handleKeyDown]);
 
+  // Focus once when the dialog opens. This must not depend on onClose: pages
+  // often create that callback inline, and rerunning this on each field update
+  // would steal focus from the input being typed into.
+  useEffect(() => {
+    if (!open) return;
+    const timer = window.setTimeout(() => panelRef.current?.focus(), 0);
+    return () => window.clearTimeout(timer);
+  }, [open]);
+
   // Close on overlay click
   function handleOverlayClick(e: React.MouseEvent) {
     if (e.target === overlayRef.current) {
@@ -91,6 +100,7 @@ export function Modal({
     >
       <div
         ref={panelRef}
+        tabIndex={-1}
         className={clsx(
           "w-full flex flex-col max-h-[85vh]",
           "bg-[var(--surface-card)] rounded-[var(--radius-2xl)]",
@@ -98,7 +108,7 @@ export function Modal({
           sizeStyles[size],
         )}
         style={{
-          animation: "scaleIn var(--duration-smooth) var(--ease-out-expo) both",
+          animation: "modalIn var(--duration-normal) ease-out both",
         }}
       >
         {/* Header */}

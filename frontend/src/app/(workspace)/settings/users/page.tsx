@@ -34,38 +34,38 @@ import { useDebounce } from "@/lib/use-debounce";
 
 type UserFormState = {
   email: string;
-  username: string;
   first_name: string;
   last_name: string;
   role: User["role"];
   is_active: boolean;
   password: string;
+  password_confirm: string;
   cashier_pin: string;
-  approval_pin: string;
+  cashier_pin_confirm: string;
 };
 
 type UserRequestPayload = {
   email: string;
-  username: string;
   first_name: string;
   last_name: string;
   role: User["role"];
   is_active: boolean;
   password?: string;
+  password_confirm?: string;
   cashier_pin?: string;
-  approval_pin?: string;
+  cashier_pin_confirm?: string;
 };
 
 const emptyForm: UserFormState = {
   email: "",
-  username: "",
   first_name: "",
   last_name: "",
   role: "clerk",
   is_active: true,
   password: "",
+  password_confirm: "",
   cashier_pin: "",
-  approval_pin: "",
+  cashier_pin_confirm: "",
 };
 
 function getInitials(first: string, last: string, username: string): string {
@@ -119,6 +119,11 @@ export default function UsersSettingsPage() {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<User | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [resetTarget, setResetTarget] = useState<User | null>(null);
+  const [resetKind, setResetKind] = useState<"password" | "pin" | null>(null);
+  const [resetValue, setResetValue] = useState("");
+  const [resetConfirm, setResetConfirm] = useState("");
+  const [resetting, setResetting] = useState(false);
 
   // Managers set their own approval PIN.  This deliberately uses a separate
   // endpoint from team administration so another manager never needs to know
@@ -164,7 +169,6 @@ export default function UsersSettingsPage() {
     return source.filter(
       (u) =>
         u.email.toLowerCase().includes(q) ||
-        u.username.toLowerCase().includes(q) ||
         `${u.first_name} ${u.last_name}`.trim().toLowerCase().includes(q) ||
         u.role.toLowerCase().includes(q),
     );
@@ -187,14 +191,14 @@ export default function UsersSettingsPage() {
     setEditingUser(user);
     setForm({
       email: user.email,
-      username: user.username,
       first_name: user.first_name,
       last_name: user.last_name,
       role: user.role,
       is_active: user.is_active,
       password: "",
+      password_confirm: "",
       cashier_pin: "",
-      approval_pin: "",
+      cashier_pin_confirm: "",
     });
     setImageFile(null);
     setImagePreview(resolveMediaUrl(user.profile_image));
@@ -282,7 +286,7 @@ export default function UsersSettingsPage() {
       ...prev,
       role,
       cashier_pin: role === "cashier" ? prev.cashier_pin : "",
-      approval_pin: role === "manager" ? prev.approval_pin : "",
+      cashier_pin_confirm: role === "cashier" ? prev.cashier_pin_confirm : "",
     }));
   }
 
@@ -290,7 +294,6 @@ export default function UsersSettingsPage() {
     if (!imageFile) {
       const payload: UserRequestPayload = {
         email: form.email.trim(),
-        username: form.username.trim(),
         first_name: form.first_name.trim(),
         last_name: form.last_name.trim(),
         role: form.role,
@@ -299,18 +302,14 @@ export default function UsersSettingsPage() {
 
       if (form.password.trim()) {
         payload.password = form.password;
+        payload.password_confirm = form.password_confirm;
       }
 
       if (form.cashier_pin.trim()) {
         payload.cashier_pin = form.cashier_pin;
+        payload.cashier_pin_confirm = form.cashier_pin_confirm;
       } else if (editingUser?.role === "cashier" && form.role !== "cashier") {
         payload.cashier_pin = "";
-      }
-
-      if (form.approval_pin.trim()) {
-        payload.approval_pin = form.approval_pin;
-      } else if (editingUser?.role === "manager" && form.role !== "manager") {
-        payload.approval_pin = "";
       }
 
       return payload;
@@ -318,7 +317,6 @@ export default function UsersSettingsPage() {
 
     const payload = new FormData();
     payload.append("email", form.email.trim());
-    payload.append("username", form.username.trim());
     payload.append("first_name", form.first_name.trim());
     payload.append("last_name", form.last_name.trim());
     payload.append("role", form.role);
@@ -326,18 +324,14 @@ export default function UsersSettingsPage() {
 
     if (form.password.trim()) {
       payload.append("password", form.password);
+      payload.append("password_confirm", form.password_confirm);
     }
 
     if (form.cashier_pin.trim()) {
       payload.append("cashier_pin", form.cashier_pin);
+      payload.append("cashier_pin_confirm", form.cashier_pin_confirm);
     } else if (editingUser?.role === "cashier" && form.role !== "cashier") {
       payload.append("cashier_pin", "");
-    }
-
-    if (form.approval_pin.trim()) {
-      payload.append("approval_pin", form.approval_pin);
-    } else if (editingUser?.role === "manager" && form.role !== "manager") {
-      payload.append("approval_pin", "");
     }
 
     payload.append("profile_image", imageFile);
@@ -350,19 +344,16 @@ export default function UsersSettingsPage() {
   function validateUserForm(): boolean {
     const errors: Record<string, string> = {};
     if (!form.email.trim()) errors.email = "Email is required";
-    if (!form.username.trim()) errors.username = "Username is required";
-    if (!editingUser && (!form.password || form.password.length < 8)) {
-      errors.password = "Password must be at least 8 characters";
+    if (!editingUser && !form.password) {
+      errors.password = "Password is required";
     }
-    if (editingUser && form.password && form.password.length < 8) {
-      errors.password = "Password must be at least 8 characters";
+    if (form.password && form.password !== form.password_confirm) {
+      errors.password_confirm = "Passwords do not match";
     }
     if (form.role === "cashier" && (!editingUser || editingUser.role !== "cashier") && !form.cashier_pin.trim()) {
       errors.cashier_pin = "Cashier accounts need a PIN";
     }
-    if (form.role === "manager" && (!editingUser || editingUser.role !== "manager") && !form.approval_pin.trim()) {
-      errors.approval_pin = "Manager accounts need an approval PIN";
-    }
+    if (form.role === "cashier" && form.cashier_pin !== form.cashier_pin_confirm) errors.cashier_pin_confirm = "PINs do not match";
     setFormErrors(errors);
     return Object.keys(errors).length === 0;
   }
@@ -427,13 +418,27 @@ export default function UsersSettingsPage() {
     }
   }
 
+  const canManage = (user: User) => currentUser.role === "admin" || (currentUser.role === "manager" && (user.role === "clerk" || user.role === "cashier"));
+
+  async function submitReset() {
+    if (!resetTarget || !resetKind) return;
+    if (resetValue !== resetConfirm) { addToast("error", resetKind === "pin" ? "PINs do not match." : "Passwords do not match."); return; }
+    setResetting(true);
+    try {
+      await apiRequest(`/users/${resetTarget.id}/reset-${resetKind === "pin" ? "cashier-pin" : "password"}`, { method: "POST", body: resetKind === "pin" ? { pin: resetValue, pin_confirm: resetConfirm } : { password: resetValue, password_confirm: resetConfirm } });
+      addToast("success", resetKind === "pin" ? "Cashier PIN reset." : "Password reset.");
+      setResetTarget(null); setResetKind(null); setResetValue(""); setResetConfirm("");
+    } catch (err) { addToast("error", getErrorMessage(err)); }
+    finally { setResetting(false); }
+  }
+
   const columns: Column<User>[] = [
     {
       key: "username",
       header: "User",
       sortable: true,
       render: (u) => {
-        const color = getAvatarColor(u.username);
+        const color = getAvatarColor(u.email);
         const fullName = `${u.first_name} ${u.last_name}`.trim();
         const imageSrc = resolveMediaUrl(u.profile_image);
 
@@ -443,7 +448,7 @@ export default function UsersSettingsPage() {
               // eslint-disable-next-line @next/next/no-img-element
               <img
                 src={imageSrc}
-                alt={fullName || u.username}
+                alt={fullName || u.email}
                 className="w-10 h-10 rounded-full object-cover border border-[var(--border-default)]"
               />
             ) : (
@@ -451,12 +456,12 @@ export default function UsersSettingsPage() {
                 className="flex items-center justify-center w-10 h-10 rounded-full flex-shrink-0 text-sm font-bold shadow-sm"
                 style={{ background: color.bg, color: color.text }}
               >
-                {getInitials(u.first_name, u.last_name, u.username)}
+                {getInitials(u.first_name, u.last_name, u.email)}
               </div>
             )}
             <div className="min-w-0">
               <p className="font-semibold text-[var(--text-primary)] truncate">
-                {fullName || u.username}
+                {fullName || u.email}
               </p>
               <p className="text-xs text-[var(--text-tertiary)] truncate">
                 {u.email}
@@ -518,6 +523,8 @@ export default function UsersSettingsPage() {
           >
             <Pencil size={15} />
           </Button>
+          {canManage(u) && <Button variant="ghost" size="sm" onClick={() => { setResetTarget(u); setResetKind("password"); }} title="Reset password">Reset password</Button>}
+          {canManage(u) && u.role === "cashier" && <Button variant="ghost" size="sm" onClick={() => { setResetTarget(u); setResetKind("pin"); }} title="Reset Cashier PIN">Reset PIN</Button>}
           <Button
             variant="ghost"
             size="sm"
@@ -551,11 +558,6 @@ export default function UsersSettingsPage() {
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
-            {currentUser.role === "manager" && (
-              <Button variant="secondary" onClick={() => setSelfSecurityOpen(true)} icon={<ShieldCheck size={16} />}>
-                My approval PIN
-              </Button>
-            )}
             <Button onClick={openCreateModal} icon={<UserPlus size={16} />}>
               Invite User
             </Button>
@@ -630,7 +632,7 @@ export default function UsersSettingsPage() {
               variant="primary"
               onClick={saveUser}
               loading={saving}
-              disabled={!form.username.trim() || !form.email.trim() || (!editingUser && !form.password)}
+              disabled={!form.email.trim() || (!editingUser && !form.password)}
             >
               {editingUser ? "Save Changes" : "Create User"}
             </Button>
@@ -657,14 +659,6 @@ export default function UsersSettingsPage() {
 
               <div className="grid grid-cols-2 gap-4">
                 <Input
-                  label="Username"
-                  placeholder="e.g. janedoe"
-                  value={form.username}
-                  onChange={(e) => { setForm({ ...form, username: e.target.value }); setFormErrors((prev) => ({ ...prev, username: "" })); }}
-                  required
-                  error={formErrors.username}
-                />
-                <Input
                   label="Email Address"
                   type="email"
                   placeholder="jane@company.com"
@@ -677,11 +671,14 @@ export default function UsersSettingsPage() {
 
               <Select
                 label="System Role"
-                options={[
+                options={currentUser.role === "admin" ? [
                   { value: "admin", label: "Administrator (Full Access)" },
                   { value: "manager", label: "Manager (Inventory & Reviews)" },
                   { value: "clerk", label: "Clerk (Stock In/Out)" },
                   { value: "cashier", label: "Cashier (POS Only)" },
+                ] : [
+                  { value: "clerk", label: "Clerk" },
+                  { value: "cashier", label: "Cashier" },
                 ]}
                 value={form.role}
                 onChange={(e) => handleRoleChange(e.target.value as User["role"])}
@@ -723,18 +720,18 @@ export default function UsersSettingsPage() {
           </div>
 
           <div className="grid gap-4">
-            <Input
-              label="Temporary Password"
+            {!editingUser && <><Input
+              label="Password"
               type="password"
               placeholder="Minimum 8 characters"
               value={form.password}
               onChange={(e) => { setForm({ ...form, password: e.target.value }); setFormErrors((prev) => ({ ...prev, password: "" })); }}
-              required={!editingUser}
-              helperText={editingUser ? "Leave blank to keep the current password." : "User must use this to log in for the first time."}
+              required
               error={formErrors.password}
             />
+            <Input label="Confirm password" type="password" value={form.password_confirm} onChange={(e) => setForm({ ...form, password_confirm: e.target.value })} required error={formErrors.password_confirm} /></>}
 
-            {form.role === "cashier" && (
+            {form.role === "cashier" && (<>
               <Input
                 label="Cashier Terminal PIN"
                 type="password"
@@ -753,37 +750,22 @@ export default function UsersSettingsPage() {
                 helperText={editingUser ? "Leave blank to keep the current PIN." : "Required for dual-factor authentication on the POS."}
                 error={formErrors.cashier_pin}
               />
-            )}
+              {!editingUser && <Input label="Confirm PIN" type="password" maxLength={6} inputMode="numeric" value={form.cashier_pin_confirm} onChange={(e) => setForm({ ...form, cashier_pin_confirm: sanitizeNumericInput(e.target.value, { allowDecimal: false }) })} required error={formErrors.cashier_pin_confirm} />}
+            </>)}
 
-            {form.role === "manager" && (
-              <Input
-                label="Manager Approval PIN"
-                type="password"
-                placeholder="e.g. 1234"
-                maxLength={6}
-                value={form.approval_pin}
-                inputMode="numeric"
-                onChange={(e) => {
-                  setForm({
-                    ...form,
-                    approval_pin: sanitizeNumericInput(e.target.value, { allowDecimal: false }),
-                  });
-                  setFormErrors((prev) => ({ ...prev, approval_pin: "" }));
-                }}
-                required={!editingUser || editingUser.role !== "manager"}
-                helperText={editingUser ? "Leave blank to keep the current approval PIN." : "Required when this manager approves a cashier discount."}
-                error={formErrors.approval_pin}
-              />
-            )}
           </div>
 
           <Switch
-            label="Account active"
-            description="Disabled users cannot sign in."
+            label="Allow sign in"
+            description="Turn off to block access."
             checked={form.is_active}
             onChange={(checked) => setForm({ ...form, is_active: checked })}
           />
         </form>
+      </Modal>
+
+      <Modal open={Boolean(resetTarget && resetKind)} onClose={() => !resetting && setResetTarget(null)} title={resetKind === "pin" ? "Reset Cashier PIN" : "Reset password"} size="sm" footer={<><Button variant="ghost" onClick={() => setResetTarget(null)} disabled={resetting}>Cancel</Button><Button onClick={() => void submitReset()} loading={resetting}>{resetKind === "pin" ? "Reset PIN" : "Reset password"}</Button></>}>
+        <div className="space-y-4"><Input label={resetKind === "pin" ? "New PIN" : "New password"} type="password" value={resetValue} onChange={(event) => setResetValue(event.target.value)} inputMode={resetKind === "pin" ? "numeric" : undefined} maxLength={resetKind === "pin" ? 6 : undefined} /><Input label={resetKind === "pin" ? "Confirm PIN" : "Confirm password"} type="password" value={resetConfirm} onChange={(event) => setResetConfirm(event.target.value)} inputMode={resetKind === "pin" ? "numeric" : undefined} maxLength={resetKind === "pin" ? 6 : undefined} /></div>
       </Modal>
 
       <Modal

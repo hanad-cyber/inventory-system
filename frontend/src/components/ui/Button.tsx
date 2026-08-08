@@ -15,7 +15,7 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const variantStyles: Record<ButtonVariant, string> = {
   primary:
-    "bg-[linear-gradient(135deg,var(--primary-500),var(--primary-700))] text-white shadow-[0_10px_22px_rgba(31,95,170,0.22)] hover:brightness-[1.03] active:brightness-95 focus-visible:shadow-[var(--shadow-glow-primary)]",
+    "bg-[var(--primary-600)] text-white hover:bg-[var(--primary-700)] active:bg-[var(--primary-800)] focus-visible:shadow-[var(--shadow-glow-primary)]",
   secondary:
     "bg-[var(--surface-card)] text-[var(--text-primary)] border border-[var(--border-default)] hover:bg-[var(--gray-50)] hover:border-[var(--border-strong)] active:bg-[var(--gray-100)]",
   ghost:
@@ -54,11 +54,13 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
       <button
         ref={ref}
         disabled={isDisabled}
+        aria-busy={loading || undefined}
         className={clsx(
           "inline-flex items-center justify-center font-semibold transition-all",
           "outline-none focus-visible:outline-none",
           "disabled:opacity-50 disabled:cursor-not-allowed",
-          "active:scale-[0.98]",
+          "active:brightness-95",
+          variant === "primary" && "hover:-translate-y-px active:translate-y-0 disabled:translate-y-0",
           variantStyles[variant],
           sizeStyles[size],
           className,

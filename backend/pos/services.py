@@ -2,7 +2,7 @@ import hashlib
 import json
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
@@ -17,16 +17,33 @@ from inventory.services import apply_stock_movement, log_audit
 from pos.models import (
     CashierShift,
     DiscountApproval,
+    DiscountApprovalRequest,
+    DiscountRequestStatus,
     IdempotencyKey,
     Payment,
     PaymentMethod,
     PaymentStatus,
     Return,
+    ReturnExchangeRequest,
+    ReturnExchangeRequestStatus,
     ReturnItem,
+    ReturnStatus,
     Sale,
     SaleItem,
     SaleStatus,
 )
+
+
+class DiscountRequestConflict(exceptions.APIException):
+    status_code = 409
+    default_detail = "This discount request has already been processed."
+    default_code = "discount_request_processed"
+
+
+class ReturnExchangeRequestConflict(exceptions.APIException):
+    status_code = 409
+    default_detail = "This return or exchange request has already been processed."
+    default_code = "return_exchange_request_processed"
 
 
 def get_current_shift(cashier):
@@ -158,6 +175,28 @@ def _cart_fingerprint(normalized_items):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _discount_request_cart_fingerprint(*, normalized_items, cashier, pos_session, subtotal):
+    """Bind a request to the terminal, cashier, and exact server-priced cart."""
+    rows = []
+    for item in normalized_items:
+        rows.append(
+            {
+                "product_id": str(item["product"].id),
+                "qty": str(_money(item["qty"])),
+                "unit_price": str(_money(item["unit_price"])),
+                "serial_numbers": sorted(item.get("serial_numbers", [])),
+            }
+        )
+    payload = {
+        "cashier_id": str(cashier.id),
+        "pos_session_id": str(pos_session.id),
+        "items": sorted(rows, key=lambda row: (row["product_id"], row["qty"], row["unit_price"], row["serial_numbers"])),
+        "subtotal": str(_money(subtotal)),
+    }
+    encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _validate_discount_amount(*, subtotal, discount):
     if discount <= 0:
         raise exceptions.ValidationError({"detail": "Discount must be greater than zero."})
@@ -167,6 +206,295 @@ def _validate_discount_amount(*, subtotal, discount):
         raise exceptions.ValidationError(
             {"detail": "Discount must be less than the merchandise subtotal. Free sales are not allowed."}
         )
+
+
+def _validate_discount_request_amount(*, subtotal, discount):
+    if discount <= Decimal("0.00"):
+        raise exceptions.ValidationError({"requested_discount": "Discount must be greater than zero."})
+    if discount > subtotal:
+        raise exceptions.ValidationError({"requested_discount": "Discount cannot exceed the cart total."})
+
+
+def _expire_discount_request(discount_request, *, now=None):
+    now = now or timezone.now()
+    if discount_request.status == DiscountRequestStatus.PENDING and discount_request.expires_at <= now:
+        DiscountApprovalRequest.objects.filter(
+            pk=discount_request.pk,
+            status=DiscountRequestStatus.PENDING,
+        ).update(status=DiscountRequestStatus.EXPIRED)
+        discount_request.status = DiscountRequestStatus.EXPIRED
+    return discount_request
+
+
+@transaction.atomic
+def create_discount_request(*, cashier, pos_session, items_data, requested_discount, reason):
+    """Create one pending request using server-calculated prices and totals."""
+    if not get_current_shift(cashier):
+        raise exceptions.ValidationError({"detail": "Open a shift before requesting a discount."})
+
+    reason = (reason or "").strip()
+    if not reason:
+        raise exceptions.ValidationError({"reason": "Reason is required."})
+
+    normalized_items, _ = _normalize_sale_items(items_data, lock_products=True)
+    subtotal = _subtotal_for_items(normalized_items)
+    discount_amount = _money(requested_discount)
+    _validate_discount_request_amount(subtotal=subtotal, discount=discount_amount)
+    fingerprint = _discount_request_cart_fingerprint(
+        normalized_items=normalized_items,
+        cashier=cashier,
+        pos_session=pos_session,
+        subtotal=subtotal,
+    )
+    now = timezone.now()
+    DiscountApprovalRequest.objects.filter(
+        cashier=cashier,
+        pos_session=pos_session,
+        cart_fingerprint=fingerprint,
+        status=DiscountRequestStatus.PENDING,
+        expires_at__lte=now,
+    ).update(status=DiscountRequestStatus.EXPIRED)
+    existing = (
+        DiscountApprovalRequest.objects.select_for_update()
+        .filter(
+            cashier=cashier,
+            pos_session=pos_session,
+            cart_fingerprint=fingerprint,
+            status=DiscountRequestStatus.PENDING,
+        )
+        .first()
+    )
+    if existing is not None:
+        return existing, False
+
+    try:
+        with transaction.atomic():
+            discount_request = DiscountApprovalRequest.objects.create(
+                cashier=cashier,
+                pos_session=pos_session,
+                cart_fingerprint=fingerprint,
+                cart_subtotal=subtotal,
+                requested_discount=discount_amount,
+                final_total=_money(subtotal - discount_amount),
+                reason=reason,
+                expires_at=now + timedelta(seconds=getattr(settings, "DISCOUNT_REQUEST_TTL_SECONDS", 600)),
+            )
+    except IntegrityError:
+        discount_request = DiscountApprovalRequest.objects.filter(
+            cashier=cashier,
+            pos_session=pos_session,
+            cart_fingerprint=fingerprint,
+            status=DiscountRequestStatus.PENDING,
+        ).first()
+        if discount_request is None:
+            raise
+        return discount_request, False
+
+    log_audit(
+        cashier,
+        "discount_request_created",
+        "DiscountApprovalRequest",
+        discount_request.id,
+        {
+            "cart_subtotal": str(subtotal),
+            "requested_discount": str(discount_amount),
+            "reason": reason,
+            "expires_at": discount_request.expires_at.isoformat(),
+        },
+    )
+    return discount_request, True
+
+
+@transaction.atomic
+def cancel_discount_request(*, cashier, discount_request_id):
+    try:
+        discount_request = DiscountApprovalRequest.objects.select_for_update().get(id=discount_request_id)
+    except DiscountApprovalRequest.DoesNotExist as exc:
+        raise exceptions.NotFound("Discount request was not found.") from exc
+
+    if discount_request.cashier_id != cashier.id:
+        raise exceptions.PermissionDenied("You can only cancel your own discount request.")
+    _expire_discount_request(discount_request)
+    if discount_request.status != DiscountRequestStatus.PENDING:
+        raise exceptions.ValidationError({"detail": "Only a pending discount request can be cancelled."})
+
+    discount_request.status = DiscountRequestStatus.CANCELLED
+    discount_request.save(update_fields=["status"])
+    log_audit(
+        cashier,
+        "discount_request_cancelled",
+        "DiscountApprovalRequest",
+        discount_request.id,
+        {"requested_discount": str(discount_request.requested_discount)},
+    )
+    return discount_request
+
+
+@transaction.atomic
+def get_discount_request(*, cashier, discount_request_id):
+    try:
+        discount_request = DiscountApprovalRequest.objects.select_for_update().get(id=discount_request_id)
+    except DiscountApprovalRequest.DoesNotExist as exc:
+        raise exceptions.NotFound("Discount request was not found.") from exc
+    if discount_request.cashier_id != cashier.id:
+        raise exceptions.NotFound("Discount request was not found.")
+    _expire_discount_request(discount_request)
+    return discount_request
+
+
+def list_pending_discount_requests_for_approval():
+    """Return only actionable requests after expiring stale pending rows."""
+    now = timezone.now()
+    DiscountApprovalRequest.objects.filter(
+        status=DiscountRequestStatus.PENDING,
+        expires_at__lte=now,
+    ).update(status=DiscountRequestStatus.EXPIRED)
+    return DiscountApprovalRequest.objects.filter(
+        status=DiscountRequestStatus.PENDING,
+        expires_at__gt=now,
+    ).select_related("cashier").order_by("requested_at")
+
+
+@transaction.atomic
+def get_discount_request_for_approval(*, discount_request_id):
+    try:
+        discount_request = (
+            DiscountApprovalRequest.objects.select_for_update().get(id=discount_request_id)
+        )
+    except DiscountApprovalRequest.DoesNotExist as exc:
+        raise exceptions.NotFound("Discount request was not found.") from exc
+    _expire_discount_request(discount_request)
+    return discount_request
+
+
+def review_discount_request(*, reviewer, discount_request_id, approve, rejection_reason=""):
+    """Approve or reject a single pending request once, under a row lock."""
+    became_expired = False
+    with transaction.atomic():
+        try:
+            discount_request = (
+            DiscountApprovalRequest.objects.select_for_update().get(id=discount_request_id)
+            )
+        except DiscountApprovalRequest.DoesNotExist as exc:
+            raise exceptions.NotFound("Discount request was not found.") from exc
+
+        if discount_request.status == DiscountRequestStatus.PENDING and discount_request.expires_at <= timezone.now():
+            discount_request.status = DiscountRequestStatus.EXPIRED
+            discount_request.save(update_fields=["status"])
+            became_expired = True
+        elif discount_request.status != DiscountRequestStatus.PENDING:
+            raise DiscountRequestConflict(
+                {"detail": f"This discount request is {discount_request.get_status_display().lower()} and cannot be reviewed."}
+            )
+        else:
+            reviewed_at = timezone.now()
+            discount_request.status = DiscountRequestStatus.APPROVED if approve else DiscountRequestStatus.REJECTED
+            discount_request.reviewed_by = reviewer
+            discount_request.reviewed_at = reviewed_at
+            discount_request.rejection_reason = "" if approve else (rejection_reason or "").strip()
+            discount_request.save(
+                update_fields=["status", "reviewed_by", "reviewed_at", "rejection_reason"]
+            )
+            log_audit(
+                reviewer,
+                "discount_request_approved" if approve else "discount_request_rejected",
+                "DiscountApprovalRequest",
+                discount_request.id,
+                {
+                    "cashier_id": str(discount_request.cashier_id),
+                    "requested_discount": str(discount_request.requested_discount),
+                    "rejection_reason": discount_request.rejection_reason,
+                },
+            )
+    if became_expired:
+        raise exceptions.ValidationError({"detail": "This discount request has expired and cannot be reviewed."})
+    return discount_request
+
+
+def apply_discount_request(*, cashier, pos_session, discount_request_id, items_data):
+    """Apply an approved request to the matching checkout cart once."""
+    cart_changed = False
+    with transaction.atomic():
+        try:
+            discount_request = DiscountApprovalRequest.objects.select_for_update().get(id=discount_request_id)
+        except DiscountApprovalRequest.DoesNotExist as exc:
+            raise exceptions.NotFound("Discount request was not found.") from exc
+
+        if discount_request.cashier_id != cashier.id:
+            raise exceptions.PermissionDenied("This discount request belongs to a different cashier.")
+        if discount_request.pos_session_id != pos_session.id:
+            raise exceptions.ValidationError({"detail": "Cart changed. Send a new discount request."})
+        _expire_discount_request(discount_request)
+        if discount_request.status != DiscountRequestStatus.APPROVED:
+            raise exceptions.ValidationError({"detail": f"This discount request is {discount_request.get_status_display().lower()} and cannot be applied."})
+
+        normalized_items, _ = _normalize_sale_items(items_data, lock_products=True)
+        subtotal = _subtotal_for_items(normalized_items)
+        fingerprint = _discount_request_cart_fingerprint(
+            normalized_items=normalized_items,
+            cashier=cashier,
+            pos_session=pos_session,
+            subtotal=subtotal,
+        )
+        if fingerprint != discount_request.cart_fingerprint:
+            discount_request.status = DiscountRequestStatus.CANCELLED
+            discount_request.rejection_reason = "Cart changed. Send a new discount request."
+            discount_request.save(update_fields=["status", "rejection_reason"])
+            cart_changed = True
+        else:
+            discount_request.status = DiscountRequestStatus.APPLIED
+            discount_request.applied_at = timezone.now()
+            discount_request.save(update_fields=["status", "applied_at"])
+            log_audit(
+                cashier,
+                "discount_request_applied",
+                "DiscountApprovalRequest",
+                discount_request.id,
+                {
+                    "cart_subtotal": str(subtotal),
+                    "approved_discount": str(discount_request.requested_discount),
+                    "final_total": str(discount_request.final_total),
+                },
+            )
+    if cart_changed:
+        raise exceptions.ValidationError({"detail": "Cart changed. Send a new discount request."})
+    return discount_request
+
+
+def _get_applied_discount_request(*, request_id, cashier, pos_session, normalized_items, subtotal):
+    try:
+        # reviewed_by is nullable. PostgreSQL rejects FOR UPDATE when it is
+        # combined with that nullable outer join, so lock only this concrete
+        # request row and let Django load the manager separately if needed.
+        discount_request = DiscountApprovalRequest.objects.select_for_update().get(id=request_id)
+    except DiscountApprovalRequest.DoesNotExist as exc:
+        raise exceptions.ValidationError({"detail": "Discount request was not found."}) from exc
+
+    if discount_request.cashier_id != cashier.id:
+        raise exceptions.ValidationError({"detail": "This discount request belongs to a different cashier."})
+    if discount_request.pos_session_id != pos_session.id:
+        raise exceptions.ValidationError({"detail": "Cart changed. Send a new discount request."})
+    if discount_request.sale_id is not None:
+        raise exceptions.ValidationError({"detail": "This discount request has already been used."})
+    if discount_request.expires_at <= timezone.now():
+        if discount_request.status in {DiscountRequestStatus.PENDING, DiscountRequestStatus.APPROVED, DiscountRequestStatus.APPLIED}:
+            discount_request.status = DiscountRequestStatus.EXPIRED
+            discount_request.save(update_fields=["status"])
+        raise exceptions.ValidationError({"detail": "Approval expired. Send a new discount request."})
+    if discount_request.status != DiscountRequestStatus.APPLIED:
+        raise exceptions.ValidationError({"detail": "Apply the approved discount before completing this sale."})
+    fingerprint = _discount_request_cart_fingerprint(
+        normalized_items=normalized_items,
+        cashier=cashier,
+        pos_session=pos_session,
+        subtotal=subtotal,
+    )
+    if fingerprint != discount_request.cart_fingerprint:
+        discount_request.status = DiscountRequestStatus.CANCELLED
+        discount_request.rejection_reason = "Cart changed. Send a new discount request."
+        discount_request.save(update_fields=["status", "rejection_reason"])
+        raise exceptions.ValidationError({"detail": "Cart changed. Send a new discount request."})
+    return discount_request
 
 
 def _ensure_verified_payment_methods(payments_data):
@@ -260,7 +588,12 @@ def create_sale(
     tax=Decimal("0"),
     discount=Decimal("0"),
     discount_approval_id=None,
+    discount_request_id=None,
+    pos_session=None,
     idempotency_key=None,
+    customer_phone="",
+    stock_movement_reference_type="sale",
+    stock_movement_reason="",
 ):
     if idempotency_key:
         existing_sale = Sale.objects.filter(idempotency_key=idempotency_key).first()
@@ -285,7 +618,10 @@ def create_sale(
     normalized_items, requested_quantities = _normalize_sale_items(items_data, lock_products=True)
     subtotal = _subtotal_for_items(normalized_items)
     approval = None
+    discount_request = None
     discount_amount = Decimal("0.00")
+    if discount_approval_id and discount_request_id:
+        raise exceptions.ValidationError({"detail": "Use one discount authorization for a sale."})
     if discount_approval_id:
         approval = _get_valid_discount_approval(
             approval_id=discount_approval_id,
@@ -295,13 +631,29 @@ def create_sale(
             tax_amount=tax_amount,
         )
         discount_amount = approval.discount_amount
+    elif discount_request_id:
+        if pos_session is None:
+            raise exceptions.ValidationError({"detail": "POS terminal session is required for this discount request."})
+        discount_request = _get_applied_discount_request(
+            request_id=discount_request_id,
+            cashier=cashier,
+            pos_session=pos_session,
+            normalized_items=normalized_items,
+            subtotal=subtotal,
+        )
+        discount_amount = discount_request.requested_discount
 
     total = _money(subtotal - discount_amount)
+    high_value_categories = {"phones", "phone", "laptops", "laptop", "tablets", "tablet"}
+    has_high_value_item = any((item["product"].category or "").strip().lower() in high_value_categories for item in normalized_items)
+    customer_phone = (customer_phone or "").strip()
+    if (total >= Decimal("100.00") or has_high_value_item) and not customer_phone:
+        raise exceptions.ValidationError({"customer_phone": "Customer phone is required for this sale."})
     if total < Decimal("0.00"):
         raise exceptions.ValidationError({"detail": "Sale total cannot be negative."})
-    if total <= 0:
+    if total == 0 and not discount_request:
         raise exceptions.ValidationError({"detail": "A normal sale must have a positive total."})
-    if not payments_data:
+    if total > 0 and not payments_data:
         raise exceptions.ValidationError({"detail": "Sale requires at least one payment."})
     _ensure_verified_payment_methods(payments_data)
 
@@ -340,11 +692,12 @@ def create_sale(
             subtotal=subtotal,
             tax=tax_amount,
             discount=discount_amount,
-            discount_reason=approval.reason if approval else "",
-            discount_approved_by=approval.approved_by if approval else None,
+            discount_reason=(approval.reason if approval else (discount_request.reason if discount_request else "")),
+            discount_approved_by=(approval.approved_by if approval else (discount_request.reviewed_by if discount_request else None)),
             total=total,
             idempotency_key=idempotency_key,
             forced_offline_sync=False,
+            customer_phone=customer_phone,
         )
     except IntegrityError as exc:
         existing_sale = Sale.objects.filter(idempotency_key=idempotency_key).first()
@@ -402,8 +755,8 @@ def create_sale(
             qty_delta=-sale_item.qty,
             movement_type=StockTransactionType.SALE,
             performed_by=cashier,
-            reason=f"Sale {sale.receipt_no}",
-            reference_type="sale",
+            reason=stock_movement_reason or f"Sale {sale.receipt_no}",
+            reference_type=stock_movement_reference_type,
             reference_id=sale.id,
         )
 
@@ -416,6 +769,16 @@ def create_sale(
             "discount_used",
             "DiscountApproval",
             approval.id,
+            {"sale_id": str(sale.id), "receipt_no": sale.receipt_no, "discount": str(discount_amount)},
+        )
+    if discount_request:
+        discount_request.sale = sale
+        discount_request.save(update_fields=["sale"])
+        log_audit(
+            cashier,
+            "discount_request_sale_completed",
+            "DiscountApprovalRequest",
+            discount_request.id,
             {"sale_id": str(sale.id), "receipt_no": sale.receipt_no, "discount": str(discount_amount)},
         )
 
@@ -431,6 +794,7 @@ def create_sale(
             "status": sale.status,
             "discount": str(discount_amount),
             "discount_approval_id": str(approval.id) if approval else None,
+            "discount_request_id": str(discount_request.id) if discount_request else None,
         },
     )
 
@@ -438,12 +802,31 @@ def create_sale(
 
 
 @transaction.atomic
-def create_return(*, cashier, sale, reason, items_data, idempotency_key=None):
+def create_return(
+    *,
+    cashier,
+    sale,
+    reason,
+    items_data,
+    idempotency_key=None,
+    condition="sellable",
+    restock=True,
+    receipt_confirmed=True,
+    approved_by=None,
+    approval_reason="",
+    exception_reason="",
+    exchange_sale=None,
+    customer_difference=Decimal("0"),
+):
     if idempotency_key:
         existing_return = Return.objects.filter(idempotency_key=idempotency_key).first()
         if existing_return:
             return existing_return
         _reserve_idempotency_key(idempotency_key, "return")
+
+    # Lock every return against the sale so concurrent cashiers cannot consume
+    # the same returnable quantity.
+    sale = Sale.objects.select_for_update().get(pk=sale.pk)
 
     # ── CRITICAL: Shift Enforcement for Refunds ──
     active_shift = get_current_shift(cashier)
@@ -458,6 +841,10 @@ def create_return(*, cashier, sale, reason, items_data, idempotency_key=None):
     if not items_data:
         raise exceptions.ValidationError({"detail": "Return must include at least one item."})
 
+    sale_item_ids = [item["sale_item_id"] for item in items_data]
+    if len(sale_item_ids) != len(set(sale_item_ids)):
+        raise exceptions.ValidationError({"detail": "Each sale item can be returned only once per request."})
+
     try:
         return_record = Return.objects.create(
             sale=sale,
@@ -465,6 +852,17 @@ def create_return(*, cashier, sale, reason, items_data, idempotency_key=None):
             reason=reason,
             refund_total=Decimal("0"),
             idempotency_key=idempotency_key,
+            status=ReturnStatus.COMPLETED,
+            condition=condition,
+            restocked=restock,
+            receipt_confirmed=receipt_confirmed,
+            approved_by=approved_by,
+            approved_at=timezone.now() if approved_by else None,
+            approval_reason=approval_reason,
+            exception_reason=exception_reason,
+            exchange_sale=exchange_sale,
+            customer_difference=customer_difference,
+            completed_at=timezone.now(),
         )
     except IntegrityError as exc:
         existing_return = Return.objects.filter(idempotency_key=idempotency_key).first()
@@ -480,18 +878,20 @@ def create_return(*, cashier, sale, reason, items_data, idempotency_key=None):
 
     # ── CRITICAL: Prevent Return Deadlocks ──
     # Sort items by product ID so apply_stock_movement acquires locks in consistent order
-    sale_item_map = {}
-    for item in items_data:
-        try:
-            sale_item_map[item["sale_item_id"]] = SaleItem.objects.get(id=item["sale_item_id"], sale=sale)
-        except SaleItem.DoesNotExist:
-            raise exceptions.ValidationError({"detail": f"Sale item with ID {item['sale_item_id']} not found."})
-            
+    sale_item_map = {
+        item.id: item
+        for item in SaleItem.objects.select_for_update().select_related("product").filter(id__in=sale_item_ids, sale=sale)
+    }
+    if len(sale_item_map) != len(sale_item_ids):
+        raise exceptions.ValidationError({"detail": "One or more items were not sold on this receipt."})
+
     items_data = sorted(items_data, key=lambda x: sale_item_map[x["sale_item_id"]].product_id)
 
     for item in items_data:
         sale_item = sale_item_map[item["sale_item_id"]]
-        qty = item["qty"]
+        qty = Decimal(str(item["qty"]))
+        if qty <= 0:
+            raise exceptions.ValidationError({"detail": "Return quantity must be greater than zero."})
 
         already_returned = (
             ReturnItem.objects.filter(sale_item=sale_item)
@@ -548,15 +948,17 @@ def create_return(*, cashier, sale, reason, items_data, idempotency_key=None):
         )
         refund_total += line_refund
 
-        apply_stock_movement(
-            product=sale_item.product,
-            qty_delta=qty,
-            movement_type=StockTransactionType.RETURN,
-            performed_by=cashier,
-            reason=f"Return for {sale.receipt_no}",
-            reference_type="return",
-            reference_id=return_record.id,
-        )
+        if restock:
+            apply_stock_movement(
+                product=sale_item.product,
+                qty_delta=qty,
+                movement_type=StockTransactionType.RETURN,
+                performed_by=cashier,
+                approved_by=approved_by,
+                reason=f"Customer return ({condition}) for {sale.receipt_no}",
+                reference_type="return",
+                reference_id=return_record.id,
+            )
 
     return_record.refund_total = refund_total
     return_record.save(update_fields=["refund_total"])
@@ -573,6 +975,249 @@ def create_return(*, cashier, sale, reason, items_data, idempotency_key=None):
         {"sale_id": str(sale.id), "refund_total": str(refund_total)},
     )
     return return_record
+
+
+@transaction.atomic
+def create_exchange(
+    *,
+    cashier,
+    sale,
+    reason,
+    items_data,
+    replacement_items,
+    condition,
+    receipt_confirmed,
+    approved_by=None,
+    approval_reason="",
+    idempotency_key=None,
+):
+    """Complete an approved return and optional replacement as one transaction."""
+    if idempotency_key:
+        existing_return = Return.objects.select_related("sale", "exchange_sale").filter(idempotency_key=idempotency_key).first()
+        if existing_return:
+            deadline = timezone.localtime(existing_return.sale.created_at).date() + timedelta(days=7)
+            return existing_return, existing_return.exchange_sale, deadline
+    if condition not in {"sellable", "opened_sellable", "damaged", "not_sellable"}:
+        raise exceptions.ValidationError({"condition": "Choose a valid return condition."})
+    if not items_data:
+        raise exceptions.ValidationError({"items": "Select at least one item to return."})
+
+    # The original sale and its lines stay locked through the entire exchange.
+    sale = Sale.objects.select_for_update().get(pk=sale.pk)
+    sale_item_ids = [item["sale_item_id"] for item in items_data]
+    if len(sale_item_ids) != len(set(sale_item_ids)):
+        raise exceptions.ValidationError({"items": "Each original sale item can be returned only once per exchange."})
+    original_items = {
+        item.id: item
+        for item in SaleItem.objects.select_for_update().filter(sale=sale, id__in=sale_item_ids)
+    }
+    if len(original_items) != len(sale_item_ids):
+        raise exceptions.ValidationError({"items": "One or more selected items were not sold on this receipt."})
+
+    deadline = timezone.localtime(sale.created_at).date() + timedelta(days=7)
+    expired = timezone.localdate() > deadline
+    normalized_replacements = _normalize_sale_items(replacement_items, lock_products=True)[0] if replacement_items else []
+    replacement_total = _subtotal_for_items(normalized_replacements)
+    requires_approval = expired or not receipt_confirmed or condition in {"damaged", "not_sellable"}
+    if requires_approval and approved_by is None:
+        raise exceptions.ValidationError({"detail": "Manager approval is required for this return or exchange."})
+    if (expired or not receipt_confirmed) and not approval_reason.strip():
+        raise exceptions.ValidationError({"approval_reason": "A manager approval or exception reason is required."})
+
+    exception_parts = []
+    if expired:
+        exception_parts.append("Return period expired")
+    if not receipt_confirmed:
+        exception_parts.append("Original receipt not presented; sale found by phone")
+    if condition != "sellable":
+        exception_parts.append(f"Condition: {condition.replace('_', ' ')}")
+    exception_reason = "; ".join(exception_parts)
+    # An opened but working item can return to normal stock. Only faulty or
+    # damaged items stay out of sellable inventory, after manager review.
+    restock = condition in {"sellable", "opened_sellable"}
+    return_record = create_return(
+        cashier=cashier,
+        sale=sale,
+        reason=reason,
+        items_data=items_data,
+        idempotency_key=idempotency_key,
+        condition=condition,
+        restock=restock,
+        receipt_confirmed=receipt_confirmed,
+        approved_by=approved_by,
+        approval_reason=approval_reason,
+        exception_reason=exception_reason,
+    )
+
+    replacement_sale = None
+    if replacement_items:
+        # Full sale value less the return refund is the recorded net cash change.
+        replacement_sale = create_sale(
+            cashier=cashier,
+            items_data=replacement_items,
+            payments_data=[{"method": PaymentMethod.CASH, "amount": replacement_total}],
+            idempotency_key=f"exchange-sale:{idempotency_key}" if idempotency_key else None,
+            customer_phone=sale.customer_phone,
+            stock_movement_reference_type="exchange_sale",
+            stock_movement_reason=f"Exchange sale for {sale.receipt_no}",
+        )
+    difference = _money(replacement_total - return_record.refund_total)
+    return_record.exchange_sale = replacement_sale
+    return_record.customer_difference = difference
+    return_record.save(update_fields=["exchange_sale", "customer_difference"])
+    log_audit(cashier, "exchange_completed", "Return", return_record.id, {
+        "sale_id": str(sale.id),
+        "replacement_sale_id": str(replacement_sale.id) if replacement_sale else None,
+        "refund_total": str(return_record.refund_total),
+        "customer_difference": str(difference),
+        "condition": condition,
+        "restocked": restock,
+        "approved_by": str(approved_by.id) if approved_by else None,
+    })
+    return return_record, replacement_sale, deadline
+
+
+def _return_exchange_requires_approval(*, sale, condition, receipt_confirmed):
+    deadline = timezone.localtime(sale.created_at).date() + timedelta(days=7)
+    return timezone.localdate() > deadline or not receipt_confirmed or condition in {"damaged", "not_sellable"}
+
+
+def _return_exchange_request_snapshot(*, sale, items_data, replacement_items):
+    """Validate current data and make a display-safe, server-priced request snapshot."""
+    if sale.status != SaleStatus.PAID:
+        raise exceptions.ValidationError({"detail": "Returns are allowed only for paid sales."})
+    if not items_data:
+        raise exceptions.ValidationError({"items": "Select at least one item to return."})
+
+    sale_item_ids = [item["sale_item_id"] for item in items_data]
+    if len(sale_item_ids) != len(set(sale_item_ids)):
+        raise exceptions.ValidationError({"items": "Each sale item can be returned only once per request."})
+    sale_items = {
+        item.id: item
+        for item in SaleItem.objects.select_related("product").filter(sale=sale, id__in=sale_item_ids)
+    }
+    if len(sale_items) != len(sale_item_ids):
+        raise exceptions.ValidationError({"items": "One or more items were not sold on this receipt."})
+
+    returned_items = []
+    return_credit = Decimal("0.00")
+    for item in items_data:
+        sale_item = sale_items[item["sale_item_id"]]
+        qty = Decimal(str(item["qty"]))
+        already_returned = ReturnItem.objects.filter(sale_item=sale_item).aggregate(total=Sum("qty")).get("total") or Decimal("0")
+        if qty <= 0 or qty > sale_item.qty - already_returned:
+            raise exceptions.ValidationError({"detail": "Return quantity exceeds sold quantity."})
+        line_credit = _money(qty * sale_item.unit_price * (sale.total / sale.subtotal)) if sale.subtotal else Decimal("0.00")
+        return_credit += line_credit
+        returned_items.append({
+            "sale_item_id": str(sale_item.id), "qty": str(qty), "serial_numbers": item.get("serial_numbers", []),
+            "product_name": sale_item.product.name, "product_sku": sale_item.product.sku,
+            "unit_price": str(sale_item.unit_price), "line_credit": str(line_credit),
+        })
+
+    normalized_replacements, requested_quantities = _normalize_sale_items(replacement_items, lock_products=False) if replacement_items else ([], {})
+    balances = {balance.product_id: balance.quantity_on_hand for balance in InventoryBalance.objects.filter(product_id__in=requested_quantities)}
+    for product_id, qty in requested_quantities.items():
+        if balances.get(product_id, Decimal("0")) < qty:
+            raise exceptions.ValidationError({"detail": "Insufficient replacement stock."})
+    replacement_snapshot = [
+        {
+            "product_id": str(item["product"].id), "qty": str(item["qty"]), "serial_numbers": item["serial_numbers"],
+            "product_name": item["product"].name, "product_sku": item["product"].sku,
+            "unit_price": str(item["unit_price"]),
+        }
+        for item in normalized_replacements
+    ]
+    replacement_total = _subtotal_for_items(normalized_replacements) if normalized_replacements else Decimal("0.00")
+    return returned_items, replacement_snapshot, _money(return_credit), replacement_total
+
+
+@transaction.atomic
+def create_return_exchange_request(*, cashier, sale, reason, items_data, replacement_items, condition, receipt_confirmed):
+    if condition not in {"sellable", "opened_sellable", "damaged", "not_sellable"}:
+        raise exceptions.ValidationError({"condition": "Choose a valid return condition."})
+    sale = Sale.objects.select_for_update().get(pk=sale.pk)
+    if not _return_exchange_requires_approval(sale=sale, condition=condition, receipt_confirmed=receipt_confirmed):
+        raise exceptions.ValidationError({"detail": "This return does not require manager approval."})
+    returned_items, replacement_snapshot, return_credit, replacement_total = _return_exchange_request_snapshot(
+        sale=sale, items_data=items_data, replacement_items=replacement_items,
+    )
+    request = ReturnExchangeRequest.objects.create(
+        sale=sale, cashier=cashier, reason=reason, condition=condition, receipt_confirmed=receipt_confirmed,
+        returned_items=returned_items, replacement_items=replacement_snapshot, return_credit=return_credit,
+        replacement_total=replacement_total, customer_difference=_money(replacement_total - return_credit),
+    )
+    log_audit(cashier, "return_exchange_approval_requested", "ReturnExchangeRequest", request.id, {
+        "sale_id": str(sale.id), "condition": condition, "return_credit": str(return_credit),
+        "replacement_total": str(replacement_total),
+    })
+    return request
+
+
+def get_return_exchange_request(*, cashier, request_id):
+    try:
+        request = ReturnExchangeRequest.objects.select_related("sale", "reviewed_by").get(id=request_id)
+    except ReturnExchangeRequest.DoesNotExist as exc:
+        raise exceptions.NotFound("Return or exchange request was not found.") from exc
+    if request.cashier_id != cashier.id:
+        raise exceptions.NotFound("Return or exchange request was not found.")
+    return request
+
+
+def list_pending_return_exchange_requests():
+    return ReturnExchangeRequest.objects.filter(status=ReturnExchangeRequestStatus.PENDING).select_related("sale", "cashier").order_by("requested_at")
+
+
+@transaction.atomic
+def review_return_exchange_request(*, reviewer, request_id, approve, rejection_reason=""):
+    try:
+        request = ReturnExchangeRequest.objects.select_for_update().get(id=request_id)
+    except ReturnExchangeRequest.DoesNotExist as exc:
+        raise exceptions.NotFound("Return or exchange request was not found.") from exc
+    if request.status != ReturnExchangeRequestStatus.PENDING:
+        raise ReturnExchangeRequestConflict({"detail": "This return or exchange request has already been reviewed."})
+    request.status = ReturnExchangeRequestStatus.APPROVED if approve else ReturnExchangeRequestStatus.REJECTED
+    request.reviewed_by = reviewer
+    request.reviewed_at = timezone.now()
+    request.rejection_reason = "" if approve else rejection_reason.strip()
+    request.save(update_fields=["status", "reviewed_by", "reviewed_at", "rejection_reason"])
+    log_audit(reviewer, "return_exchange_request_approved" if approve else "return_exchange_request_rejected", "ReturnExchangeRequest", request.id, {
+        "sale_id": str(request.sale_id), "cashier_id": str(request.cashier_id), "rejection_reason": request.rejection_reason,
+    })
+    return request
+
+
+@transaction.atomic
+def complete_return_exchange_request(*, cashier, request_id, idempotency_key=None):
+    try:
+        request = ReturnExchangeRequest.objects.select_for_update().select_related("sale", "reviewed_by").get(id=request_id)
+    except ReturnExchangeRequest.DoesNotExist as exc:
+        raise exceptions.NotFound("Return or exchange request was not found.") from exc
+    if request.cashier_id != cashier.id:
+        raise exceptions.PermissionDenied("This return or exchange request belongs to a different cashier.")
+    if request.status == ReturnExchangeRequestStatus.COMPLETED and request.completed_return_id:
+        deadline = timezone.localtime(request.sale.created_at).date() + timedelta(days=7)
+        return request.completed_return, request.completed_return.exchange_sale, deadline
+    if request.status != ReturnExchangeRequestStatus.APPROVED:
+        raise exceptions.ValidationError({"detail": "Manager approval is required before completing this return or exchange."})
+    items_data = [
+        {
+            **{key: item[key] for key in ("qty", "serial_numbers") if key in item},
+            "sale_item_id": UUID(str(item["sale_item_id"])),
+        }
+        for item in request.returned_items
+    ]
+    replacement_items = [{key: item[key] for key in ("product_id", "qty", "serial_numbers") if key in item} for item in request.replacement_items]
+    return_record, replacement_sale, deadline = create_exchange(
+        cashier=cashier, sale=request.sale, reason=request.reason, items_data=items_data,
+        replacement_items=replacement_items, condition=request.condition, receipt_confirmed=request.receipt_confirmed,
+        approved_by=request.reviewed_by, approval_reason="Manager-approved return or exchange request.", idempotency_key=idempotency_key,
+    )
+    request.status = ReturnExchangeRequestStatus.COMPLETED
+    request.completed_return = return_record
+    request.save(update_fields=["status", "completed_return"])
+    log_audit(cashier, "return_exchange_request_completed", "ReturnExchangeRequest", request.id, {"return_id": str(return_record.id)})
+    return return_record, replacement_sale, deadline
 
 
 @transaction.atomic

@@ -23,16 +23,32 @@ class AdjustmentStatus(models.TextChoices):
 class StockTakeStatus(models.TextChoices):
     DRAFT = "draft", "Draft"
     IN_PROGRESS = "in_progress", "In Progress"
+    PENDING_REVIEW = "pending_review", "Pending Review"
     COMPLETED = "completed", "Completed"
     CANCELLED = "cancelled", "Cancelled"
 
 
 class PurchaseOrderStatus(models.TextChoices):
     DRAFT = "draft", "Draft"
+    PENDING_APPROVAL = "pending_approval", "Pending Approval"
+    REJECTED = "rejected", "Rejected"
     ORDERED = "ordered", "Ordered"
     PARTIALLY_RECEIVED = "partially_received", "Partially Received"
     RECEIVED = "received", "Received"
     CANCELLED = "cancelled", "Cancelled"
+
+
+class PurchaseOrderNotification(models.Model):
+    recipient = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="purchase_order_notifications")
+    purchase_order = models.ForeignKey("PurchaseOrder", on_delete=models.CASCADE, related_name="notifications")
+    is_read = models.BooleanField(default=False)
+    is_resolved = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    read_at = models.DateTimeField(blank=True, null=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["recipient", "purchase_order"], name="unique_po_approval_notification")]
+        ordering = ["-created_at"]
 
 
 class InventoryBalance(models.Model):
@@ -66,6 +82,7 @@ class StockTransaction(models.Model):
     reference_type = models.CharField(max_length=50, blank=True)
     reference_id = models.UUIDField(blank=True, null=True)
     reason = models.CharField(max_length=255, blank=True)
+    reference_note = models.CharField(max_length=255, blank=True)
     performed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="performed_transactions")
     approved_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -94,6 +111,23 @@ class PurchaseOrder(models.Model):
     notes = models.TextField(blank=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="purchase_orders_created")
     submitted_at = models.DateTimeField(blank=True, null=True)
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="purchase_orders_approved",
+        blank=True,
+        null=True,
+    )
+    approved_at = models.DateTimeField(blank=True, null=True)
+    rejected_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="purchase_orders_rejected",
+        blank=True,
+        null=True,
+    )
+    rejected_at = models.DateTimeField(blank=True, null=True)
+    rejection_reason = models.CharField(max_length=500, blank=True)
     received_at = models.DateTimeField(blank=True, null=True)
     cancelled_at = models.DateTimeField(blank=True, null=True)
     cancelled_by = models.ForeignKey(
@@ -182,6 +216,7 @@ class AdjustmentRequest(models.Model):
     product = models.ForeignKey("catalog.Product", on_delete=models.PROTECT, related_name="adjustment_requests")
     delta_qty = models.DecimalField(max_digits=14, decimal_places=2)
     reason = models.CharField(max_length=255)
+    note = models.TextField(blank=True)
     status = models.CharField(max_length=20, choices=AdjustmentStatus.choices, default=AdjustmentStatus.PENDING)
     requested_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="requested_adjustments")
     reviewed_by = models.ForeignKey(
@@ -228,6 +263,11 @@ class StockTakeSession(models.Model):
         blank=True,
         null=True,
     )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="reviewed_stock_take_sessions", blank=True, null=True,
+    )
+    reviewed_at = models.DateTimeField(blank=True, null=True)
+    review_note = models.TextField(blank=True)
     line_count = models.PositiveIntegerField(default=0)
     counted_line_count = models.PositiveIntegerField(default=0)
     total_expected_qty = models.DecimalField(max_digits=14, decimal_places=2, default=0)

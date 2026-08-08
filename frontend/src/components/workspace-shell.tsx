@@ -1,9 +1,21 @@
 ﻿"use client";
 
 import { api } from "@/lib/api";
+import { DiscountApprovalReviewModal } from "@/components/discount-approvals/DiscountApprovalReviewModal";
+import { ReturnExchangeApprovalReviewModal } from "@/components/cashier/return-exchange/ReturnExchangeApprovalReviewModal";
+import { approveReturnExchangeRequest, getPendingReturnExchangeApprovals, rejectReturnExchangeRequest } from "@/lib/return-exchange-approval-api";
+import type { ReturnExchangeApprovalRequest } from "@/components/cashier/return-exchange/types";
+import {
+  approveDiscountRequest,
+  getPendingDiscountApprovals,
+  rejectDiscountRequest,
+  type DiscountApprovalRequest,
+} from "@/lib/discount-approval-api";
+import { approvalBadgeCount, purchaseOrderReviewPath } from "@/lib/purchase-order-workflow";
 import clsx from "clsx";
 import {
   BarChart3,
+  Bell,
   Boxes,
   ClipboardCheck,
   ChevronRight,
@@ -96,7 +108,7 @@ const navGroups: NavGroup[] = [
     items: [
       {
         href: "/inventory/movements",
-        label: "Movements",
+        label: "Stock Movements",
         icon: <ClipboardList size={20} strokeWidth={1.6} />,
         permission: "view_inventory",
       },
@@ -104,19 +116,19 @@ const navGroups: NavGroup[] = [
         href: "/inventory/purchase-orders",
         label: "Purchase Orders",
         icon: <FileCheck2 size={20} strokeWidth={1.6} />,
-        permission: "manage_inventory",
+        permission: "view_purchase_orders",
       },
       {
         href: "/inventory/stock-take",
         label: "Stock Take",
         icon: <ClipboardCheck size={20} strokeWidth={1.6} />,
-        permission: "manage_inventory",
+        permission: "manage_stock_take",
       },
       {
         href: "/inventory/adjustments",
-        label: "Adjustments",
+        label: "Manual Adjustments",
         icon: <SlidersHorizontal size={20} strokeWidth={1.6} />,
-        permission: "manage_inventory",
+        permission: "create_adjustment",
       },
     ],
   },
@@ -178,7 +190,7 @@ function getPageTitle(pathname: string): string {
     "/inventory/movements": "Stock Movements",
     "/inventory/purchase-orders": "Purchase Orders",
     "/inventory/stock-take": "Stock Take",
-    "/inventory/adjustments": "Adjustments",
+    "/inventory/adjustments": "Manual Adjustments",
     "/cashier": "Cashier POS",
     "/settings/users": "User Management",
     "/settings/audit-trail": "Audit Trail",
@@ -336,6 +348,14 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
   const [sessionVerificationUnavailable, setSessionVerificationUnavailable] = useState(false);
   const [sessionCheckAttempt, setSessionCheckAttempt] = useState(0);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [approvalOrders, setApprovalOrders] = useState<import("@/lib/types").PurchaseOrder[]>([]);
+  const [discountApprovalRequests, setDiscountApprovalRequests] = useState<DiscountApprovalRequest[]>([]);
+  const [returnExchangeApprovalRequests, setReturnExchangeApprovalRequests] = useState<ReturnExchangeApprovalRequest[]>([]);
+  const [approvalDropdownOpen, setApprovalDropdownOpen] = useState(false);
+  const [selectedDiscountRequest, setSelectedDiscountRequest] = useState<DiscountApprovalRequest | null>(null);
+  const [reviewingDiscountRequest, setReviewingDiscountRequest] = useState(false);
+  const [selectedReturnExchangeRequest, setSelectedReturnExchangeRequest] = useState<ReturnExchangeApprovalRequest | null>(null);
+  const [reviewingReturnExchangeRequest, setReviewingReturnExchangeRequest] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -374,6 +394,91 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
   useEffect(() => {
     setSidebarOpen(false);
   }, [pathname]);
+
+  const canSeeApprovalNotifications =
+    (userRole === "manager" || userRole === "admin") &&
+    (userPermissions.includes("*") || userPermissions.includes("approve_discount"));
+  const pendingApprovalCount = approvalOrders.length + discountApprovalRequests.length + returnExchangeApprovalRequests.length;
+
+  const loadApprovalNotifications = useCallback(async () => {
+    if (!canSeeApprovalNotifications) {
+      setApprovalOrders([]);
+      setDiscountApprovalRequests([]);
+      setReturnExchangeApprovalRequests([]);
+      return;
+    }
+    try {
+      const [purchaseOrderResult, discountRequestResult, returnExchangeResult] = await Promise.all([
+        api.pendingPurchaseOrderApprovals(),
+        getPendingDiscountApprovals(),
+        getPendingReturnExchangeApprovals(),
+      ]);
+      setApprovalOrders(Array.isArray(purchaseOrderResult) ? purchaseOrderResult : purchaseOrderResult.results ?? []);
+      setDiscountApprovalRequests(discountRequestResult.results ?? []);
+      setReturnExchangeApprovalRequests(returnExchangeResult.results ?? []);
+    } catch {
+      // The badge is non-critical; leave the current list visible on transient failures.
+    }
+  }, [canSeeApprovalNotifications]);
+
+  useEffect(() => {
+    if (!canSeeApprovalNotifications) return;
+    void loadApprovalNotifications();
+    const interval = window.setInterval(() => void loadApprovalNotifications(), 60_000);
+    const handleApprovalUpdate = () => void loadApprovalNotifications();
+    window.addEventListener("purchase-order-approval-updated", handleApprovalUpdate);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("purchase-order-approval-updated", handleApprovalUpdate);
+    };
+  }, [canSeeApprovalNotifications, loadApprovalNotifications]);
+
+  function openApprovalDropdown() {
+    setApprovalDropdownOpen((open) => !open);
+    if (!approvalDropdownOpen) void loadApprovalNotifications();
+  }
+
+  function reviewApproval(orderId: string) {
+    setApprovalDropdownOpen(false);
+    router.push(purchaseOrderReviewPath(orderId));
+  }
+
+  function openDiscountRequestReview(discountRequest: DiscountApprovalRequest) {
+    setApprovalDropdownOpen(false);
+    setSelectedDiscountRequest(discountRequest);
+  }
+
+  async function reviewDiscountRequest(approve: boolean, rejectionReason = "") {
+    if (!selectedDiscountRequest || reviewingDiscountRequest) return;
+    setReviewingDiscountRequest(true);
+    try {
+      const reviewed = approve
+        ? await approveDiscountRequest(selectedDiscountRequest.id)
+        : await rejectDiscountRequest(selectedDiscountRequest.id, rejectionReason.trim());
+      setDiscountApprovalRequests((requests) => requests.filter((request) => request.id !== reviewed.id));
+      setSelectedDiscountRequest(null);
+      addToast("success", approve ? "Discount request approved." : "Discount request rejected.");
+    } catch (error) {
+      addToast("error", error instanceof Error ? error.message : "Unable to review this discount request.");
+      void loadApprovalNotifications();
+    } finally {
+      setReviewingDiscountRequest(false);
+    }
+  }
+
+  async function reviewReturnExchangeRequest(approve: boolean, rejectionReason = "") {
+    if (!selectedReturnExchangeRequest || reviewingReturnExchangeRequest) return;
+    setReviewingReturnExchangeRequest(true);
+    try {
+      const reviewed = approve ? await approveReturnExchangeRequest(selectedReturnExchangeRequest.id) : await rejectReturnExchangeRequest(selectedReturnExchangeRequest.id, rejectionReason.trim());
+      setReturnExchangeApprovalRequests((requests) => requests.filter((request) => request.id !== reviewed.id));
+      setSelectedReturnExchangeRequest(null);
+      addToast("success", approve ? "Return or exchange request approved." : "Return or exchange request rejected.");
+    } catch (error) {
+      addToast("error", error instanceof Error ? error.message : "Unable to review this return or exchange request.");
+      void loadApprovalNotifications();
+    } finally { setReviewingReturnExchangeRequest(false); }
+  }
 
   async function handleLogout() {
     if (loggingOut) {
@@ -467,8 +572,8 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
             isCollapsed ? "w-[80px]" : "w-[260px]",
           )}
           style={{
-            background: "var(--surface-card)",
-            borderRight: "1px solid var(--border-default)",
+            background: "var(--surface-sidebar)",
+            borderRight: "1px solid var(--border-subtle)",
           }}
         >
           <div
@@ -540,43 +645,20 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
                         key={item.href}
                         href={item.href}
                         className={clsx(
-                          "flex items-center gap-3 rounded-[var(--radius-lg)] px-3 py-2.5 text-[13px] font-medium transition-all group relative",
+                          "nx-nav-item flex items-center gap-3 rounded-[var(--radius-md)] px-3 py-2 text-[13px] font-medium transition-colors group relative focus-visible:outline-none",
+                          active && "nx-nav-item--active",
                           isCollapsed && "justify-center",
                         )}
                         title={isCollapsed ? item.label : ""}
-                        style={{
-                          background: active ? "var(--primary-50)" : "transparent",
-                          color: active ? "var(--primary-700)" : "var(--text-secondary)",
-                          transitionDuration: "var(--duration-normal)",
-                          ...(active && !isCollapsed
-                            ? {
-                              boxShadow: "inset 3px 0 0 0 var(--primary-500)",
-                            }
-                            : {}),
-                        }}
-                        onMouseEnter={(event) => {
-                          if (!active) {
-                            event.currentTarget.style.background = "var(--gray-50)";
-                            event.currentTarget.style.color = "var(--text-primary)";
-                          }
-                        }}
-                        onMouseLeave={(event) => {
-                          if (!active) {
-                            event.currentTarget.style.background = "transparent";
-                            event.currentTarget.style.color = "var(--text-secondary)";
-                          }
-                        }}
+                        style={{ transitionDuration: "var(--duration-normal)" }}
                       >
-                        <span className={clsx("flex-shrink-0 transition-transform", active && "scale-110")}>
+                        <span className="flex-shrink-0 transition-transform group-hover:translate-x-px">
                           {item.icon}
                         </span>
                         {!isCollapsed && (
                           <span className="animate-in fade-in slide-in-from-left-1 duration-300">
                             {item.label}
                           </span>
-                        )}
-                        {isCollapsed && active && (
-                          <div className="absolute left-0 w-1 h-6 bg-[var(--primary-500)] rounded-r-full" />
                         )}
                       </Link>
                     );
@@ -650,8 +732,8 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
           <header
             className="sticky top-0 z-30 flex items-center justify-between gap-4 px-5 h-16 flex-shrink-0 lg:px-8"
             style={{
-              background: "var(--surface-card)",
-              borderBottom: "1px solid var(--border-default)",
+              background: "var(--surface-header)",
+              borderBottom: "1px solid var(--border-subtle)",
               backdropFilter: "var(--backdrop-blur)",
             }}
           >
@@ -707,6 +789,80 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
             </div>
 
             <div className="flex items-center gap-2">
+              {canSeeApprovalNotifications && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    className="relative flex-shrink-0 rounded-[var(--radius-md)] p-2 transition-colors"
+                    style={{
+                      background: approvalDropdownOpen ? "var(--primary-50)" : "var(--surface-muted)",
+                      border: "1px solid var(--border-default)",
+                      color: approvalDropdownOpen ? "var(--primary-700)" : "var(--text-secondary)",
+                    }}
+                    onClick={openApprovalDropdown}
+                    aria-label={`Approvals waiting${pendingApprovalCount ? `: ${pendingApprovalCount}` : ""}`}
+                    aria-expanded={approvalDropdownOpen}
+                  >
+                    <Bell size={18} />
+                    {approvalBadgeCount(pendingApprovalCount) > 0 && (
+                      <span className="absolute -right-1 -top-1 flex min-h-4 min-w-4 items-center justify-center rounded-full bg-[var(--danger-600)] px-1 text-[10px] font-bold leading-4 text-white ring-2 ring-[var(--surface-card)]">
+                        {approvalBadgeCount(pendingApprovalCount) > 99 ? "99+" : approvalBadgeCount(pendingApprovalCount)}
+                      </span>
+                    )}
+                  </button>
+                  {approvalDropdownOpen && (
+                    <div className="absolute right-0 top-12 z-50 w-[min(22rem,calc(100vw-2rem))] overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] shadow-[var(--shadow-xl)]">
+                      <div className="border-b border-[var(--border-subtle)] px-4 py-3">
+                        <p className="text-sm font-bold text-[var(--text-primary)]">Approvals Waiting</p>
+                        <p className="mt-0.5 text-xs text-[var(--text-tertiary)]">{pendingApprovalCount} pending review{pendingApprovalCount === 1 ? "" : "s"}</p>
+                      </div>
+                      <div className="max-h-[min(28rem,70vh)] overflow-y-auto p-2">
+                        {pendingApprovalCount === 0 ? (
+                          <p className="px-3 py-6 text-center text-sm text-[var(--text-secondary)]">No approvals waiting</p>
+                        ) : (
+                          <div className="space-y-3">
+                            {approvalOrders.length > 0 && (
+                              <section>
+                                <p className="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-tertiary)]">Purchase Orders</p>
+                                {approvalOrders.map((order) => (
+                                  <button key={order.id} type="button" className="w-full rounded-lg px-3 py-3 text-left transition-colors hover:bg-[var(--gray-50)]" onClick={() => reviewApproval(order.id)}>
+                                    <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="truncate text-sm font-bold text-[var(--text-primary)]">{order.order_no}</p><p className="truncate text-xs text-[var(--text-secondary)]">{order.supplier_name ?? "Supplier"}</p></div><span className="flex-shrink-0 text-xs font-bold text-[var(--text-primary)]">${Number(order.order_total ?? 0).toFixed(2)}</span></div>
+                                    <p className="mt-1 text-[11px] text-[var(--text-tertiary)]">Created by: {order.created_by_email ?? "Unknown"}</p>
+                                    <span className="mt-2 inline-flex text-xs font-semibold text-[var(--primary-700)]">Review <ChevronRight size={13} className="ml-0.5" /></span>
+                                  </button>
+                                ))}
+                              </section>
+                            )}
+                            {discountApprovalRequests.length > 0 && (
+                              <section>
+                                <p className="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-tertiary)]">Discount Requests</p>
+                                {discountApprovalRequests.map((discountRequest) => (
+                                  <button key={discountRequest.id} type="button" className="w-full rounded-lg px-3 py-3 text-left transition-colors hover:bg-[var(--gray-50)]" onClick={() => openDiscountRequestReview(discountRequest)}>
+                                    <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="truncate text-sm font-bold text-[var(--text-primary)]">{discountRequest.cashier_name}</p><p className="truncate text-xs text-[var(--text-secondary)]">Cart: ${Number(discountRequest.cart_subtotal).toFixed(2)} · Request: ${Number(discountRequest.requested_discount).toFixed(2)}</p></div><span className="flex-shrink-0 text-xs font-semibold text-[var(--primary-700)]">Review</span></div>
+                                    <p className="mt-1 line-clamp-2 text-[11px] text-[var(--text-tertiary)]">{discountRequest.reason}</p>
+                                    <p className="mt-1 text-[11px] text-[var(--text-tertiary)]">Requested: {new Date(discountRequest.requested_at).toLocaleString()}</p>
+                                  </button>
+                                ))}
+                              </section>
+                            )}
+                            {returnExchangeApprovalRequests.length > 0 && (
+                              <section>
+                                <p className="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-tertiary)]">Return / Exchange Requests</p>
+                                {returnExchangeApprovalRequests.map((request) => (
+                                  <button key={request.id} type="button" className="w-full rounded-lg px-3 py-3 text-left transition-colors hover:bg-[var(--gray-50)]" onClick={() => { setApprovalDropdownOpen(false); setSelectedReturnExchangeRequest(request); }}>
+                                    <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="truncate text-sm font-bold text-[var(--text-primary)]">{request.receipt_no}</p><p className="truncate text-xs text-[var(--text-secondary)]">{request.cashier_name} · {request.condition.replaceAll("_", " ")}</p></div><span className="flex-shrink-0 text-xs font-semibold text-[var(--primary-700)]">Review</span></div>
+                                    <p className="mt-1 text-[11px] text-[var(--text-tertiary)]">{request.reason}</p>
+                                  </button>
+                                ))}
+                              </section>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
               <button
                 type="button"
                 className="flex-shrink-0 rounded-[var(--radius-md)] p-2 transition-colors"
@@ -731,6 +887,23 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
               </button>
             </div>
           </header>
+
+          <DiscountApprovalReviewModal
+            discountRequest={selectedDiscountRequest}
+            isReviewing={reviewingDiscountRequest}
+            onClose={() => {
+              if (!reviewingDiscountRequest) setSelectedDiscountRequest(null);
+            }}
+            onApprove={() => reviewDiscountRequest(true)}
+            onReject={(reason) => reviewDiscountRequest(false, reason)}
+          />
+          <ReturnExchangeApprovalReviewModal
+            request={selectedReturnExchangeRequest}
+            reviewing={reviewingReturnExchangeRequest}
+            onClose={() => { if (!reviewingReturnExchangeRequest) setSelectedReturnExchangeRequest(null); }}
+            onApprove={() => reviewReturnExchangeRequest(true)}
+            onReject={(reason) => reviewReturnExchangeRequest(false, reason)}
+          />
 
           <div className="px-5 pt-6 pb-2 lg:px-8">
             <h1

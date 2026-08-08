@@ -1,10 +1,14 @@
 ﻿"use client";
 
 import { Button, Card, Input, Modal, useToast } from "@/components/ui";
+import { ReturnExchangeModal } from "@/components/cashier/return-exchange/ReturnExchangeModal";
+import { DiscountRequestModal } from "@/components/cashier/discount/DiscountRequestModal";
 import { useWorkspaceAccess } from "@/components/workspace-shell";
 import { apiRequest } from "@/lib/api";
 import { formatCurrency } from "@/lib/currency";
 import { getErrorMessage } from "@/lib/types";
+import { discountRequestStatusText, isDiscountRequestCartLocked } from "@/lib/discount-request-utils";
+import { useDiscountRequest } from "@/hooks/use-discount-request";
 import { useOfflinePOS } from "@/lib/use-offline-pos";
 import { useServiceWorker } from "@/lib/use-service-worker";
 import clsx from "clsx";
@@ -28,7 +32,7 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
-import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { sanitizeNumericInput } from "@/lib/form-validation";
 import { useRouter } from "next/navigation";
 
@@ -51,16 +55,6 @@ type ProductOption = {
 
 type ShiftStatus = "unknown" | "open" | "closed";
 
-type DiscountApproval = {
-  id: string;
-  approved_subtotal: string;
-  discount_amount: string;
-  reason: string;
-  expires_at: string;
-  approved_by_email: string;
-  total_after_discount: string;
-};
-
 type ReceiptSale = {
   id: string;
   receipt_no: string;
@@ -69,13 +63,20 @@ type ReceiptSale = {
   discount: string;
   total: string;
   paid_total: string;
+  customer_phone?: string;
+  masked_customer_phone?: string;
   created_at: string;
+  return_deadline?: string;
+  return_status?: "returnable" | "partially_returned" | "fully_returned";
   items: Array<{
+    id: string;
     product_name: string;
     product_sku: string;
     qty: string;
     unit_price: string;
     line_total: string;
+    returned_quantity?: string;
+    returnable_quantity?: string;
   }>;
 };
 
@@ -180,13 +181,10 @@ export default function CashierPage() {
   // State
   const [items, setItems] = useState<CartItem[]>([]);
   const [paymentAmount, setPaymentAmount] = useState("");
-  const [discountApproval, setDiscountApproval] = useState<DiscountApproval | null>(null);
+  const [customerPhone, setCustomerPhone] = useState("");
   const [discountModalOpen, setDiscountModalOpen] = useState(false);
-  const [requestedDiscount, setRequestedDiscount] = useState("");
-  const [discountReason, setDiscountReason] = useState("");
-  const [managerEmail, setManagerEmail] = useState("");
-  const [managerPin, setManagerPin] = useState("");
-  const [approvingDiscount, setApprovingDiscount] = useState(false);
+  const { discountRequest, isSubmitting: isDiscountRequestSubmitting, send: sendDiscountRequest, cancel: cancelDiscountRequest, apply: applyDiscountRequest, refresh: refreshDiscountRequest, clear: clearDiscountRequest } = useDiscountRequest();
+  const automaticallyApplyingDiscountRequestId = useRef<string | null>(null);
   const [terminalLocked, setTerminalLocked] = useState(false);
 
   // Shift State
@@ -195,6 +193,7 @@ export default function CashierPage() {
   const [shiftStatus, setShiftStatus] = useState<ShiftStatus>("unknown");
 
   const [loading, setLoading] = useState(false);
+  const saleSubmissionRef = useRef(false);
   const [receiptId, setReceiptId] = useState("");
   const [receiptNo, setReceiptNo] = useState("");
   const [printing, setPrinting] = useState(false);
@@ -202,6 +201,7 @@ export default function CashierPage() {
   const [lastSaleTotal, setLastSaleTotal] = useState(0);
   const [lastSaleItems, setLastSaleItems] = useState(0);
   const [lastSaleChange, setLastSaleChange] = useState(0);
+  const [exchangeOpen, setExchangeOpen] = useState(false);
 
   // Searchable Dropdown State
   const [searchQuery, setSearchQuery] = useState("");
@@ -217,15 +217,14 @@ export default function CashierPage() {
 
   const totalQty = useMemo(() => items.reduce((acc, item) => acc + Number(item.qty || 0), 0), [items]);
 
-  const approvalSubtotal = Number(discountApproval?.approved_subtotal ?? subtotal);
-  const discountValue = Number(discountApproval?.discount_amount ?? 0);
-  const approvedTotal = Number(discountApproval?.total_after_discount ?? subtotal - discountValue);
-  const summarySubtotal = Number.isFinite(approvalSubtotal) ? approvalSubtotal : subtotal;
+  const appliedDiscountRequest = discountRequest?.status === "applied" ? discountRequest : null;
+  const discountValue = appliedDiscountRequest ? Number(appliedDiscountRequest.requested_discount) : 0;
+  const summarySubtotal = appliedDiscountRequest ? Number(appliedDiscountRequest.cart_subtotal) : subtotal;
   const grandTotal = Math.max(
     0,
-    Number.isFinite(approvedTotal) ? approvedTotal : subtotal - discountValue,
+    Number.isFinite(summarySubtotal) ? summarySubtotal - discountValue : subtotal,
   );
-  const cartLockedByApproval = discountApproval !== null;
+  const cartLockedByApproval = isDiscountRequestCartLocked(discountRequest);
   const tenderedPaymentUsd = useMemo(() => {
     if (!paymentAmount.trim()) {
       return grandTotal;
@@ -273,7 +272,7 @@ export default function CashierPage() {
 
   function addProductToCart(product: ProductOption) {
     if (cartLockedByApproval) {
-      addToast("info", "This cart has a manager-approved discount. Cancel the approval before changing it.");
+      addToast("info", "This cart has a discount request. Open the request before changing the cart.");
       return;
     }
 
@@ -321,7 +320,7 @@ export default function CashierPage() {
 
   function updateSerialNumbers(index: number, value: string) {
     if (cartLockedByApproval) {
-      addToast("info", "This cart has a manager-approved discount. Cancel the approval before changing it.");
+      addToast("info", "This cart has a discount request. Open the request before changing the cart.");
       return;
     }
 
@@ -429,7 +428,7 @@ export default function CashierPage() {
 
   function adjustQty(index: number, delta: number) {
     if (cartLockedByApproval) {
-      addToast("info", "This cart has a manager-approved discount. Cancel the approval before changing it.");
+      addToast("info", "This cart has a discount request. Open the request before changing the cart.");
       return;
     }
 
@@ -461,7 +460,7 @@ export default function CashierPage() {
 
   function removeItem(index: number) {
     if (cartLockedByApproval) {
-      addToast("info", "This cart has a manager-approved discount. Cancel the approval before changing it.");
+      addToast("info", "This cart has a discount request. Open the request before changing the cart.");
       return;
     }
     setItems((prev) => prev.filter((_, idx) => idx !== index));
@@ -474,19 +473,19 @@ export default function CashierPage() {
     return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   }
 
-  function saleItemsPayload() {
-    return items.map((item) => ({
+  const saleItemsPayload = useCallback(() => (
+    items.map((item) => ({
       product_id: item.product_id,
       qty: item.qty,
       ...(item.serial_numbers?.length ? { serial_numbers: item.serial_numbers } : {}),
-    }));
-  }
+    }))
+  ), [items]);
 
   function clearTerminalCartAndReturnToLogin(message: string) {
     setTerminalLocked(true);
     setItems([]);
     setPaymentAmount("");
-    setDiscountApproval(null);
+    clearDiscountRequest();
     try {
       localStorage.removeItem(cartStorageKey);
     } catch {
@@ -505,78 +504,81 @@ export default function CashierPage() {
     return true;
   }
 
-  function resetManagerApprovalForm() {
-    setRequestedDiscount("");
-    setDiscountReason("");
-    setManagerEmail("");
-    setManagerPin("");
-  }
-
   function closeDiscountModal() {
-    if (approvingDiscount) {
+    if (isDiscountRequestSubmitting) {
       return;
     }
     setDiscountModalOpen(false);
-    resetManagerApprovalForm();
   }
 
-  function cancelDiscountApproval() {
-    setDiscountApproval(null);
-    addToast("info", "Manager discount approval cancelled. The cart can be edited again.");
-  }
-
-  async function requestManagerDiscount() {
+  async function requestDiscount(amount: string, reason: string) {
     if (items.length === 0) {
-      addToast("error", "Add at least one item before requesting a discount.");
+      addToast("error", "Cart is empty.");
       return;
     }
     if (connectionStatus !== "online") {
-      addToast("error", "Manager discounts need a live connection and cannot be approved offline.");
+      addToast("error", "Discount requests need a live connection.");
       return;
     }
-
-    const requestedAmount = Number(requestedDiscount);
-    if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
-      addToast("error", "Enter a valid discount amount.");
-      return;
-    }
-    if (requestedAmount >= subtotal) {
-      addToast("error", "A manager discount must be less than the merchandise subtotal. Free sales are not allowed.");
-      return;
-    }
-    if (discountReason.trim().length < 3) {
-      addToast("error", "Enter a short reason for the discount.");
-      return;
-    }
-    if (!managerEmail.trim() || !managerPin) {
-      addToast("error", "The manager must enter their email and approval PIN.");
-      return;
-    }
-
-    setApprovingDiscount(true);
     try {
-      const approval = await apiRequest<DiscountApproval>("/pos/discount-approvals", {
-        method: "POST",
-        body: {
-          items: saleItemsPayload(),
-          discount: requestedAmount.toFixed(2),
-          reason: discountReason.trim(),
-          manager_email: managerEmail.trim(),
-          manager_pin: managerPin,
-        },
+      await sendDiscountRequest({
+        items: saleItemsPayload(),
+        requestedDiscount: Number(amount).toFixed(2),
+        reason,
       });
-      setDiscountApproval(approval);
-      setDiscountModalOpen(false);
-      resetManagerApprovalForm();
-      addToast("success", `Discount approved by ${approval.approved_by_email}. The cart is now locked until sale or cancellation.`);
+      addToast("success", "Discount request sent. Waiting for manager approval.");
     } catch (error) {
       if (!handleTerminalSessionError(error)) {
         addToast("error", getErrorMessage(error));
       }
-    } finally {
-      // Never retain a manager approval PIN after an approval attempt.
-      setManagerPin("");
-      setApprovingDiscount(false);
+    }
+  }
+
+  async function cancelCurrentDiscountRequest() {
+    try {
+      await cancelDiscountRequest();
+      addToast("info", "Discount request cancelled. The cart can be edited again.");
+    } catch (error) {
+      if (!handleTerminalSessionError(error)) {
+        addToast("error", getErrorMessage(error));
+      }
+    }
+  }
+
+  async function applyCurrentDiscountRequest() {
+    try {
+      await applyDiscountRequest(saleItemsPayload());
+      addToast("success", "Discount applied. Complete the sale when payment is ready.");
+    } catch (error) {
+      if (!handleTerminalSessionError(error)) {
+        addToast("error", getErrorMessage(error));
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (discountRequest?.status !== "approved") return;
+    if (automaticallyApplyingDiscountRequestId.current === discountRequest.id) return;
+
+    automaticallyApplyingDiscountRequestId.current = discountRequest.id;
+    void (async () => {
+      try {
+        await applyDiscountRequest(saleItemsPayload());
+        addToast("success", "Discount approved and applied. Complete the sale when payment is ready.");
+      } catch (error) {
+        addToast("error", getErrorMessage(error));
+      }
+    })();
+  }, [addToast, applyDiscountRequest, discountRequest?.id, discountRequest?.status, saleItemsPayload]);
+
+  async function refreshPosData() {
+    void refreshCatalog();
+    try {
+      await refreshDiscountRequest();
+    } catch (error) {
+      if (!handleTerminalSessionError(error)) {
+        addToast("error", getErrorMessage(error));
+      }
     }
   }
 
@@ -669,14 +671,23 @@ export default function CashierPage() {
       }
     }
 
-    if (discountApproval && Date.parse(discountApproval.expires_at) <= Date.now()) {
-      setDiscountApproval(null);
-      addToast("error", "The manager discount approval expired. Request it again before completing the sale.");
+    if (discountRequest?.status === "approved") {
+      addToast("error", "Apply the approved discount before completing the sale.");
       return false;
     }
 
-    if (!Number.isFinite(grandTotal) || grandTotal <= 0) {
-      addToast("error", "A normal sale must have a positive total.");
+    if (discountRequest?.status === "pending") {
+      addToast("error", "Wait for manager approval before completing a discounted sale.");
+      return false;
+    }
+
+    if (discountRequest?.status === "expired") {
+      addToast("error", "Approval expired. Send a new discount request.");
+      return false;
+    }
+
+    if (!Number.isFinite(grandTotal) || grandTotal < 0) {
+      addToast("error", "The sale total is invalid.");
       return false;
     }
 
@@ -686,7 +697,7 @@ export default function CashierPage() {
     const appliedPaymentAmount = Math.min(grandTotal, normalizedPaymentAmount);
     const changeDueAmount = Math.max(0, normalizedPaymentAmount - grandTotal);
 
-    if (!Number.isFinite(normalizedPaymentAmount) || normalizedPaymentAmount <= 0) {
+    if (!Number.isFinite(normalizedPaymentAmount) || normalizedPaymentAmount < 0) {
       addToast(
         "error",
         "Enter a valid payment amount in dollars.",
@@ -694,7 +705,7 @@ export default function CashierPage() {
       return false;
     }
 
-    const payments = [
+    const payments = grandTotal === 0 ? [] : [
       {
         method: "cash",
         amount: appliedPaymentAmount.toFixed(2),
@@ -726,10 +737,14 @@ export default function CashierPage() {
     const salePayload = {
       items: saleItemsPayload(),
       payments,
-      ...(discountApproval ? { discount_approval_id: discountApproval.id } : {}),
+      ...(appliedDiscountRequest ? { discount_request_id: appliedDiscountRequest.id } : {}),
+      customer_phone: customerPhone.trim(),
     };
 
+    if (saleSubmissionRef.current) return false;
+
     // Sales are server-authoritative. Never queue or complete a browser-only sale.
+    saleSubmissionRef.current = true;
     setLoading(true);
     try {
       const sale = await apiRequest<ReceiptSale>("/pos/sales", {
@@ -750,16 +765,14 @@ export default function CashierPage() {
       setReceiptModalOpen(true);
       setItems([]);
       setPaymentAmount("");
-      setDiscountApproval(null);
+      setCustomerPhone("");
+      clearDiscountRequest();
 
 
       return true;
     } catch (err) {
       const message = getErrorMessage(err);
       if (!handleTerminalSessionError(err)) {
-        if (discountApproval && /discount approval|cart changed|approved order total/i.test(message)) {
-          setDiscountApproval(null);
-        }
         addToast(
           "error",
           message.includes("Cannot reach API")
@@ -769,6 +782,7 @@ export default function CashierPage() {
       }
       return false;
     } finally {
+      saleSubmissionRef.current = false;
       setLoading(false);
     }
   }
@@ -811,6 +825,8 @@ export default function CashierPage() {
     const dateStr = receiptDate.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
     const timeStr = receiptDate.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
     const receiptNo = sale.receipt_no;
+    const maskedPhone = sale.customer_phone ? `${sale.customer_phone.slice(0, 3)}***${sale.customer_phone.slice(-4)}` : "";
+    const returnDeadline = new Date(receiptDate); returnDeadline.setDate(returnDeadline.getDate() + 7);
     const totalFormatted = formatCurrency(sale.total);
     const paidFormatted = formatCurrency(sale.paid_total);
     const itemCount = sale.items.reduce((total, item) => total + Number(item.qty || 0), 0);
@@ -857,6 +873,7 @@ export default function CashierPage() {
       margin: 6px 0;
     }
     .header { font-size: 16px; font-weight: bold; letter-spacing: 1px; }
+    .logo { display: block; width: 48mm; max-height: 18mm; object-fit: contain; margin: 0 auto 3px; filter: grayscale(100%); }
     .subheader { font-size: 10px; color: #555; margin-top: 2px; }
     .row { display: flex; justify-content: space-between; gap: 4px; }
     .row .label { flex: 1; }
@@ -872,9 +889,10 @@ export default function CashierPage() {
 </head>
 <body>
   <div class="center">
+    <img class="logo" src="${window.location.origin}/branding/al-raxma-logo.png" alt="AL-RAXMA Electronics">
     <div class="header">AL-RAXMA</div>
     <div class="subheader">Electronics & General Trading</div>
-    <div class="subheader">Mogadishu, Somalia</div>
+    <div class="subheader">Hargeisa, Somaliland</div>
     <div class="subheader">Tel: +252 61 XXX XXXX</div>
   </div>
 
@@ -894,6 +912,13 @@ export default function CashierPage() {
   </div>
 
   <div class="double"></div>
+
+  ${maskedPhone ? `<div class="row"><span class="label">Customer Phone</span><span class="value">${maskedPhone}</span></div>` : ""}
+  <div class="row"><span class="label">Purchase Date</span><span class="value">${dateStr}</span></div>
+  <div class="row"><span class="label">Return Deadline</span><span class="value">${returnDeadline.toLocaleDateString()}</span></div>
+  <div class="row"><span class="label">Return Period</span><span class="value">7 days</span></div>
+  <div class="dashed"></div>
+  <div class="footer"><strong>Return / Exchange Policy</strong><br>Return or exchange allowed within 7 days.<br>Original receipt is preferred. Customer phone can find the sale.<br>Product must be in acceptable condition. Manager approval may be required.<br>Expired returns require manager approval.</div>
   ${itemRows}
   <div class="double"></div>
 
@@ -926,8 +951,6 @@ export default function CashierPage() {
 
   <div class="center footer">
     <p>Thank you for shopping with us!</p>
-    <p>Goods sold are not returnable</p>
-    <p>without original receipt.</p>
     <br>
     <div class="barcode">${receiptNo}</div>
     <br>
@@ -991,10 +1014,10 @@ export default function CashierPage() {
               <h2 className="text-base font-bold tracking-tight text-[var(--text-primary)]">Point of Sale</h2>
               <button
                 type="button"
-                onClick={() => void refreshCatalog()}
+                onClick={() => void refreshPosData()}
                 disabled={catalogLoading || connectionStatus === "offline"}
                 className="ml-2 p-1.5 rounded-lg text-[var(--text-tertiary)] hover:bg-[var(--gray-100)] hover:text-[var(--text-primary)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                title="Refresh product catalog"
+                title="Refresh products and discount approval"
               >
                 <RefreshCw size={14} className={clsx(catalogLoading && "animate-spin")} />
               </button>
@@ -1034,6 +1057,14 @@ export default function CashierPage() {
                 {shiftStatus === "open" ? <Unlock size={10} /> : shiftStatus === "closed" ? <Lock size={10} /> : <Clock size={10} />}
                 {shiftStatus === "open" ? "Shift Open" : shiftStatus === "closed" ? "Shift Closed" : "Unknown"}
               </div>
+              <button
+                type="button"
+                onClick={() => setExchangeOpen(true)}
+                disabled={shiftBlocked || loading}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-[var(--primary-50)] text-[var(--primary-700)] ring-1 ring-inset ring-[var(--primary-200)] hover:bg-[var(--primary-100)] disabled:opacity-50"
+              >
+                <RefreshCw size={10} /> Return / Exchange
+              </button>
               <button
                 type="button"
                 onClick={() => void lockTerminal()}
@@ -1134,7 +1165,7 @@ export default function CashierPage() {
             <div className="flex items-center gap-2">
               {cartLockedByApproval && (
                 <span className="rounded-full bg-[var(--success-50)] px-2 py-1 text-[9px] font-bold uppercase tracking-wider text-[var(--success-700)] ring-1 ring-inset ring-[var(--success-200)]">
-                  Manager discount approved
+                  Discount {discountRequest?.status}
                 </span>
               )}
               <span className="text-[10px] font-bold text-[var(--text-tertiary)] uppercase tabular-nums">
@@ -1144,9 +1175,9 @@ export default function CashierPage() {
                 <button
                   type="button"
                   className="text-[10px] font-bold text-[var(--warning-700)] hover:text-[var(--warning-800)] uppercase tracking-wider"
-                  onClick={cancelDiscountApproval}
+                  onClick={() => setDiscountModalOpen(true)}
                 >
-                  Cancel Approval
+                  View request
                 </button>
               )}
               {items.length > 0 && (
@@ -1368,16 +1399,27 @@ export default function CashierPage() {
                   </div>
 
                   <div>
-                    {discountApproval ? (
-                      <div className="rounded-xl border border-[var(--success-200)] bg-[var(--success-50)] px-3 py-2">
-                        <p className="text-[10px] font-bold uppercase tracking-wider text-[var(--success-700)]">Manager discount</p>
-                        <p className="font-mono text-base font-bold text-[var(--success-800)]">{formatCurrency(discountValue)}</p>
+                    {discountRequest ? (
+                      <div className={clsx(
+                        "rounded-xl border px-3 py-2",
+                        discountRequest.status === "rejected"
+                          ? "border-[var(--danger-200)] bg-[var(--danger-50)]"
+                          : "border-[var(--success-200)] bg-[var(--success-50)]",
+                      )}>
+                        <p className={clsx(
+                          "text-[10px] font-bold uppercase tracking-wider",
+                          discountRequest.status === "rejected" ? "text-[var(--danger-700)]" : "text-[var(--success-700)]",
+                        )}>Discount request</p>
+                        <p className={clsx(
+                          "font-semibold text-sm",
+                          discountRequest.status === "rejected" ? "text-[var(--danger-800)]" : "text-[var(--success-800)]",
+                        )}>{discountRequestStatusText(discountRequest.status)}</p>
                         <button
                           type="button"
                           className="mt-1 text-[10px] font-bold uppercase tracking-wider text-[var(--warning-700)] hover:text-[var(--warning-800)]"
-                          onClick={cancelDiscountApproval}
+                          onClick={() => setDiscountModalOpen(true)}
                         >
-                          Cancel approval
+                          View request
                         </button>
                       </div>
                     ) : (
@@ -1388,16 +1430,22 @@ export default function CashierPage() {
                         disabled={items.length === 0 || connectionStatus !== "online" || loading}
                         onClick={() => setDiscountModalOpen(true)}
                       >
-                        Request manager discount
+                        Request discount
                       </Button>
                     )}
                   </div>
 
-                  {discountApproval && (
-                    <div className="rounded-xl border border-[var(--success-200)] bg-[var(--success-50)] px-3 py-2.5 text-xs text-[var(--success-800)]">
-                      <p className="font-semibold">Approved by {discountApproval.approved_by_email}</p>
-                      <p className="mt-0.5">Reason: {discountApproval.reason}</p>
-                      <p className="mt-0.5">This exact cart is locked until {new Date(discountApproval.expires_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.</p>
+                  {discountRequest && (
+                    <div className={clsx(
+                      "rounded-xl border px-3 py-2.5 text-xs",
+                      discountRequest.status === "rejected"
+                        ? "border-[var(--danger-200)] bg-[var(--danger-50)] text-[var(--danger-800)]"
+                        : "border-[var(--success-200)] bg-[var(--success-50)] text-[var(--success-800)]",
+                    )}>
+                      <p className="font-semibold">{discountRequestStatusText(discountRequest.status)}</p>
+                      <p className="mt-0.5">Reason: {discountRequest.reason}</p>
+                      {discountRequest.status === "rejected" && discountRequest.rejection_reason && <p className="mt-0.5">Rejection reason: {discountRequest.rejection_reason}</p>}
+                      {discountRequest.reviewed_by_name && <p className="mt-0.5">{discountRequest.status === "rejected" ? "Reviewed by" : "Approved by"} {discountRequest.reviewed_by_name}</p>}
                     </div>
                   )}
 
@@ -1416,6 +1464,7 @@ export default function CashierPage() {
                     className="text-lg font-mono"
                     helperText="Leave blank to auto-fill exact total."
                   />
+                  <Input label="Customer Phone" placeholder="0633 821 469" value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value.replace(/[^0-9+\s]/g, ""))} helperText="Required for Phones, Laptops, Tablets, or sales of $100+." />
 
                   {/* Payment breakdown */}
                   <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-ground)] p-3 space-y-1.5 text-xs">
@@ -1467,83 +1516,24 @@ export default function CashierPage() {
         </div>
       </div>
 
-      <Modal
+      <DiscountRequestModal
         open={discountModalOpen}
         onClose={closeDiscountModal}
-        title="Manager discount approval"
-        subtitle="The manager enters their limited-scope approval PIN. This approval is for this exact cart only."
-        size="sm"
-        footer={
-          <div className="flex w-full gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              className="flex-1"
-              onClick={closeDiscountModal}
-              disabled={approvingDiscount}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              variant="success"
-              className="flex-1"
-              onClick={() => void requestManagerDiscount()}
-              loading={approvingDiscount}
-              disabled={approvingDiscount}
-            >
-              Approve Discount
-            </Button>
-          </div>
-        }
-      >
-        <div className="space-y-4">
-          <div className="rounded-xl border border-[var(--primary-200)] bg-[var(--primary-50)] p-3 text-xs text-[var(--primary-800)]">
-            <p className="font-semibold">Current cart: {formatCurrency(subtotal)}</p>
-            <p className="mt-1">The server will recalculate prices and bind the approval to this cart, cashier, and a short expiry.</p>
-          </div>
-          <Input
-            label="Discount amount ($)"
-            placeholder="0.00"
-            value={requestedDiscount}
-            inputMode="decimal"
-            onChange={(event) => setRequestedDiscount(sanitizeNumericInput(event.target.value, { allowDecimal: true }))}
-            className="font-mono"
-            autoFocus
-          />
-          <Input
-            label="Reason"
-            placeholder="e.g. display item has a scratch"
-            value={discountReason}
-            onChange={(event) => setDiscountReason(event.target.value)}
-            helperText="Required for the audit trail."
-          />
-          <div className="border-t border-[var(--border-subtle)] pt-4">
-            <p className="mb-3 text-xs font-bold uppercase tracking-wider text-[var(--text-tertiary)]">Manager enters these details</p>
-            <div className="space-y-3">
-              <Input
-                label="Manager email"
-                type="email"
-                placeholder="manager@company.com"
-                value={managerEmail}
-                onChange={(event) => setManagerEmail(event.target.value)}
-                autoComplete="off"
-              />
-              <Input
-                label="Manager approval PIN"
-                type="password"
-                placeholder="4 to 6 digits"
-                value={managerPin}
-                maxLength={6}
-                inputMode="numeric"
-                onChange={(event) => setManagerPin(sanitizeNumericInput(event.target.value, { allowDecimal: false }))}
-                autoComplete="off"
-                helperText="Limited to discount approval and never stored on this terminal."
-              />
-            </div>
-          </div>
-        </div>
-      </Modal>
+        subtotal={subtotal}
+        discountRequest={discountRequest}
+        isSubmitting={isDiscountRequestSubmitting}
+        onSend={requestDiscount}
+        onCancelRequest={cancelCurrentDiscountRequest}
+        onApply={applyCurrentDiscountRequest}
+        onNewRequest={clearDiscountRequest}
+      />
+
+      <ReturnExchangeModal
+        open={exchangeOpen}
+        onClose={() => setExchangeOpen(false)}
+        products={products}
+        onCompleted={() => void refreshCatalog()}
+      />
 
       {/* ── Receipt Modal ── */}
       <Modal

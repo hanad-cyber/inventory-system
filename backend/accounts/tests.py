@@ -1,14 +1,20 @@
 from io import BytesIO
 
-from django.contrib.auth.hashers import make_password
+from django.conf import settings
+from django.contrib.auth.hashers import check_password, make_password
+from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
+from rest_framework_simplejwt.tokens import RefreshToken
 from PIL import Image
 
 from accounts.models import PosSession, User, UserRole
+from accounts.pos_sessions import create_pos_session
 from accounts.pin_security import verify_manager_approval_pin
+from inventory.models import AuditEvent
 
 
 class AuthTests(APITestCase):
@@ -324,4 +330,221 @@ class AuthTests(APITestCase):
             {"email": target.email, "password": "StrongPass123!"},
             format="json",
         )
-        self.assertEqual(login_response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(login_response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(login_response.data["detail"], "Account inactive. Contact your manager or administrator.")
+
+
+class UserAccountWorkflowTests(APITestCase):
+    password = "StrongPass123!"
+    new_password = "NewStrongPass123!"
+
+    def setUp(self):
+        cache.clear()
+        self.admin = self.make_user("admin", UserRole.ADMIN)
+        self.manager = self.make_user("manager", UserRole.MANAGER)
+        self.clerk = self.make_user("clerk", UserRole.CLERK)
+        self.cashier = self.make_user("cashier", UserRole.CASHIER, pin="1234")
+
+    def make_user(self, name, role, *, pin=None):
+        return User.objects.create_user(
+            email=f"{name}@example.com",
+            username=name,
+            password=self.password,
+            role=role,
+            cashier_pin_hash=make_password(pin) if pin else None,
+        )
+
+    def reset_password(self, actor, target, password=None):
+        self.client.force_authenticate(actor)
+        return self.client.post(
+            f"/api/v1/users/{target.id}/reset-password/",
+            {"password": password or self.new_password, "password_confirm": password or self.new_password},
+            format="json",
+        )
+
+    def test_password_reset_permissions_hashing_audit_and_secret_safety(self):
+        previous_cashier_refresh = RefreshToken.for_user(self.cashier)
+        create_pos_session(self.cashier)
+        for target in (self.admin, self.manager, self.clerk, self.cashier):
+            response = self.reset_password(self.admin, target)
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            self.assertNotIn("password", response.data)
+            target.refresh_from_db()
+            self.assertTrue(target.check_password(self.new_password))
+            self.assertNotEqual(target.password, self.new_password)
+
+        self.assertFalse(PosSession.objects.filter(user=self.cashier, revoked_at__isnull=True).exists())
+        self.client.force_authenticate(None)
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/auth/login",
+                {"email": self.clerk.email, "password": self.password},
+                format="json",
+            ).status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/auth/login",
+                {"email": self.clerk.email, "password": self.new_password},
+                format="json",
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        self.client.cookies.pop(settings.JWT_COOKIE_ACCESS, None)
+        self.client.cookies.pop(settings.JWT_COOKIE_REFRESH, None)
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/auth/cashier-login",
+                {"email": self.cashier.email, "password": self.password, "pin": "1234"},
+                format="json",
+            ).status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/auth/cashier-login",
+                {"email": self.cashier.email, "password": self.new_password, "pin": "1234"},
+                format="json",
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        self.client.cookies.pop(settings.JWT_COOKIE_REFRESH, None)
+        self.assertEqual(
+            self.client.post("/api/v1/auth/refresh", {"refresh": str(previous_cashier_refresh)}, format="json").status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+        for target in (self.clerk, self.cashier):
+            response = self.reset_password(self.manager, target, "ManagerReset123!")
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.assertEqual(self.reset_password(self.manager, self.admin).status_code, status.HTTP_403_FORBIDDEN)
+        another_manager = self.make_user("another-manager", UserRole.MANAGER)
+        self.assertEqual(self.reset_password(self.manager, another_manager).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.reset_password(self.clerk, self.cashier).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.reset_password(self.cashier, self.clerk).status_code, status.HTTP_403_FORBIDDEN)
+
+        audit = AuditEvent.objects.filter(event_type="user_password_reset", entity_id=self.cashier.id).latest("created_at")
+        self.assertEqual(audit.actor_id, self.manager.id)
+        self.assertEqual(audit.entity_type, "User")
+        self.assertEqual(audit.metadata["target_role"], UserRole.CASHIER)
+        self.assertIsNotNone(audit.created_at)
+        self.assertNotIn("password", str(audit.metadata).lower())
+        self.assertNotIn("newstrongpass", str(audit.metadata).lower())
+        self.assertNotIn("managerreset123", str(audit.metadata).lower())
+        self.assertNotIn(self.cashier.password, str(audit.metadata))
+
+    def test_cashier_pin_reset_permissions_revokes_pos_and_clears_lockout(self):
+        self.cashier.cashier_pin_failed_attempts = 3
+        self.cashier.cashier_pin_locked_until = timezone.now()
+        self.cashier.save(update_fields=["cashier_pin_failed_attempts", "cashier_pin_locked_until"])
+        create_pos_session(self.cashier)
+        self.client.force_authenticate(self.admin)
+        response = self.client.post(
+            f"/api/v1/users/{self.cashier.id}/reset-cashier-pin/",
+            {"pin": "5678", "pin_confirm": "5678"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotIn("pin", response.data)
+        self.cashier.refresh_from_db()
+        self.assertFalse(check_password("1234", self.cashier.cashier_pin_hash))
+        self.assertTrue(check_password("5678", self.cashier.cashier_pin_hash))
+        self.assertEqual(self.cashier.cashier_pin_failed_attempts, 0)
+        self.assertIsNone(self.cashier.cashier_pin_locked_until)
+        self.assertFalse(PosSession.objects.filter(user=self.cashier, revoked_at__isnull=True).exists())
+        self.client.force_authenticate(None)
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/auth/cashier-login",
+                {"email": self.cashier.email, "password": self.password, "pin": "1234"},
+                format="json",
+            ).status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/auth/cashier-login",
+                {"email": self.cashier.email, "password": self.password, "pin": "5678"},
+                format="json",
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+
+        audit = AuditEvent.objects.filter(event_type="cashier_pin_reset", entity_id=self.cashier.id).latest("created_at")
+        self.assertEqual(audit.actor_id, self.admin.id)
+        self.assertEqual(audit.entity_type, "User")
+        self.assertEqual(audit.metadata["target_role"], UserRole.CASHIER)
+        self.assertIsNotNone(audit.created_at)
+        self.assertNotIn("5678", str(audit.metadata))
+        self.assertNotIn("1234", str(audit.metadata))
+        self.assertNotIn(self.cashier.cashier_pin_hash, str(audit.metadata))
+        self.client.force_authenticate(self.manager)
+        self.assertEqual(self.client.post(f"/api/v1/users/{self.cashier.id}/reset-cashier-pin/", {"pin": "4321", "pin_confirm": "4321"}, format="json").status_code, status.HTTP_200_OK)
+        self.client.force_authenticate(self.clerk)
+        self.assertEqual(self.client.post(f"/api/v1/users/{self.cashier.id}/reset-cashier-pin/", {"pin": "4321", "pin_confirm": "4321"}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+        self.client.force_authenticate(self.cashier)
+        self.assertEqual(self.client.post(f"/api/v1/users/{self.cashier.id}/reset-cashier-pin/", {"pin": "4321", "pin_confirm": "4321"}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(self.client.post(f"/api/v1/users/{self.clerk.id}/reset-cashier-pin/", {"pin": "4321", "pin_confirm": "4321"}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_role_creation_and_management_restrictions(self):
+        self.client.force_authenticate(self.admin)
+        for role in UserRole.values:
+            response = self.client.post("/api/v1/users/", {"email": f"new-{role}@example.com", "first_name": "New", "last_name": role, "role": role, "password": self.password, "password_confirm": self.password, **({"cashier_pin": "1234", "cashier_pin_confirm": "1234"} if role == UserRole.CASHIER else {})}, format="json")
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+            self.assertNotIn("username", response.data)
+
+        self.client.force_authenticate(self.manager)
+        for role in (UserRole.CLERK, UserRole.CASHIER):
+            response = self.client.post("/api/v1/users/", {"email": f"manager-{role}@example.com", "role": role, "password": self.password, "password_confirm": self.password, **({"cashier_pin": "1234", "cashier_pin_confirm": "1234"} if role == UserRole.CASHIER else {})}, format="json")
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        for role in (UserRole.ADMIN, UserRole.MANAGER):
+            self.assertEqual(self.client.post("/api/v1/users/", {"email": f"blocked-{role}@example.com", "role": role, "password": self.password, "password_confirm": self.password}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.patch(f"/api/v1/users/{self.admin.id}/", {"first_name": "No"}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.patch(f"/api/v1/users/{self.manager.id}/", {"first_name": "No"}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.patch(f"/api/v1/users/{self.clerk.id}/", {"role": UserRole.ADMIN}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.patch(f"/api/v1/users/{self.clerk.id}/", {"role": UserRole.MANAGER}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+        self.client.force_authenticate(self.clerk)
+        self.assertEqual(self.client.get("/api/v1/users/").status_code, status.HTTP_403_FORBIDDEN)
+        self.client.force_authenticate(self.cashier)
+        self.assertEqual(self.client.get("/api/v1/users/").status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_inactive_login_messages_and_reactivation_preserve_user_and_pos_history(self):
+        previous_cashier_refresh = RefreshToken.for_user(self.cashier)
+        create_pos_session(self.cashier)
+        self.client.force_authenticate(self.admin)
+        response = self.client.patch(f"/api/v1/users/{self.cashier.id}/", {"is_active": False}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(User.objects.filter(id=self.cashier.id).exists())
+        self.assertEqual(PosSession.objects.filter(user=self.cashier).count(), 1)
+        self.assertFalse(PosSession.objects.filter(user=self.cashier, revoked_at__isnull=True).exists())
+        self.client.force_authenticate(None)
+        self.client.cookies.pop(settings.JWT_COOKIE_REFRESH, None)
+        self.assertEqual(
+            self.client.post("/api/v1/auth/refresh", {"refresh": str(previous_cashier_refresh)}, format="json").status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        deactivation_audit = AuditEvent.objects.filter(event_type="user_deactivated", entity_id=self.cashier.id).latest("created_at")
+        self.assertEqual(deactivation_audit.actor_id, self.admin.id)
+        self.assertEqual(deactivation_audit.metadata["target_role"], UserRole.CASHIER)
+        workspace_inactive = self.client.post("/api/v1/auth/login", {"email": self.cashier.email, "password": self.password}, format="json")
+        self.assertEqual(workspace_inactive.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(workspace_inactive.data["detail"], "Account inactive. Contact your manager or administrator.")
+        inactive = self.client.post("/api/v1/auth/cashier-login", {"email": self.cashier.email, "password": self.password, "pin": "1234"}, format="json")
+        self.assertEqual(inactive.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(inactive.data["detail"], "Account inactive. Contact your manager or administrator.")
+        wrong_password = self.client.post("/api/v1/auth/cashier-login", {"email": self.cashier.email, "password": "WrongPass123!", "pin": "1234"}, format="json")
+        self.assertEqual(wrong_password.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(wrong_password.data["detail"], "Invalid email or password.")
+        unknown = self.client.post("/api/v1/auth/login", {"email": "missing@example.com", "password": self.password}, format="json")
+        self.assertEqual(unknown.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(unknown.data["detail"], "Invalid email or password.")
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(self.client.patch(f"/api/v1/users/{self.cashier.id}/", {"is_active": True}, format="json").status_code, status.HTTP_200_OK)
+        activation_audit = AuditEvent.objects.filter(event_type="user_activated", entity_id=self.cashier.id).latest("created_at")
+        self.assertEqual(activation_audit.actor_id, self.admin.id)
+        self.assertEqual(activation_audit.metadata["target_role"], UserRole.CASHIER)
+        self.client.force_authenticate(None)
+        self.assertEqual(self.client.post("/api/v1/auth/cashier-login", {"email": self.cashier.email, "password": self.password, "pin": "1234"}, format="json").status_code, status.HTTP_200_OK)

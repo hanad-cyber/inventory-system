@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.contrib.auth import authenticate
+from django.contrib.auth.hashers import make_password
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils.decorators import method_decorator
@@ -9,6 +10,7 @@ from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from inventory.services import log_audit
@@ -28,7 +30,27 @@ from .serializers import (
     UserCreateSerializer,
     UserSerializer,
     UserUpdateSerializer,
+    PasswordResetSerializer,
+    CashierPinResetSerializer,
 )
+
+
+def _verify_login(email, password, request):
+    """Only disclose inactivity after a correct password was supplied."""
+    user = User.objects.filter(email__iexact=email.strip()).first()
+    if user and user.check_password(password):
+        return user
+    return None
+
+
+def _revoke_user_refresh_tokens(user):
+    """Invalidate every renewable JWT session for a security-changed account."""
+    for token in OutstandingToken.objects.filter(user=user).iterator():
+        BlacklistedToken.objects.get_or_create(token=token)
+
+
+def _can_manage(actor, target):
+    return actor.role == UserRole.ADMIN or (actor.role == UserRole.MANAGER and target.role in {UserRole.CLERK, UserRole.CASHIER})
 
 
 def _set_auth_cookies(response, refresh):
@@ -72,9 +94,11 @@ class LoginView(APIView):
         email = serializer.validated_data["email"].lower().strip()
         password = serializer.validated_data["password"]
 
-        user = authenticate(request, email=email, password=password)
-        if user is None or not user.is_active:
-            return Response({"detail": "Invalid credentials"}, status=status.HTTP_401_UNAUTHORIZED)
+        user = _verify_login(email, password, request)
+        if user is None:
+            return Response({"detail": "Invalid email or password."}, status=status.HTTP_401_UNAUTHORIZED)
+        if not user.is_active:
+            return Response({"detail": "Account inactive. Contact your manager or administrator."}, status=status.HTTP_403_FORBIDDEN)
 
         # A standard workspace login must never unlock a cash register.
         # Clear any stale terminal cookie as well, which matters on a shared PC.
@@ -110,9 +134,11 @@ class CashierLoginView(APIView):
         password = serializer.validated_data["password"]
         pin = serializer.validated_data["pin"]
 
-        user = authenticate(request, email=email, password=password)
-        if user is None or not user.is_active:
-            return Response({"detail": "Invalid credentials"}, status=status.HTTP_401_UNAUTHORIZED)
+        user = _verify_login(email, password, request)
+        if user is None:
+            return Response({"detail": "Invalid email or password."}, status=status.HTTP_401_UNAUTHORIZED)
+        if not user.is_active:
+            return Response({"detail": "Account inactive. Contact your manager or administrator."}, status=status.HTTP_403_FORBIDDEN)
 
         # ── CRITICAL: Role Permission for POS ──
         # The POS terminal is deliberately cashier-only. Managers approve
@@ -137,7 +163,7 @@ class CashierLoginView(APIView):
             )
 
         if not pin_verification.valid:
-            return Response({"detail": "Invalid cashier PIN"}, status=status.HTTP_401_UNAUTHORIZED)
+            return Response({"detail": "Incorrect cashier PIN."}, status=status.HTTP_401_UNAUTHORIZED)
 
         # Replace any terminal unlock already held by this browser. This is
         # essential on a shared register and prevents session fixation.
@@ -283,36 +309,34 @@ class UserViewSet(viewsets.ModelViewSet):
         return super().get_permissions()
 
     def create(self, request, *args, **kwargs):
-        if request.user.role != UserRole.ADMIN:
-            target_role = request.data.get("role")
-            if target_role in {UserRole.ADMIN, UserRole.MANAGER}:
-                from rest_framework.exceptions import PermissionDenied
-                raise PermissionDenied("You do not have permission to create Admin or Manager accounts.")
+        target_role = request.data.get("role")
+        if request.user.role == UserRole.MANAGER and target_role not in {UserRole.CLERK, UserRole.CASHIER}:
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied("Managers can create Clerk and Cashier accounts only.")
         return super().create(request, *args, **kwargs)
 
     def update(self, request, *args, **kwargs):
         user = self.get_object()
+        was_active = user.is_active
         if request.user.role != UserRole.ADMIN:
-            if user.role in {UserRole.ADMIN, UserRole.MANAGER}:
+            if not _can_manage(request.user, user):
                 from rest_framework.exceptions import PermissionDenied
                 raise PermissionDenied("You do not have permission to modify Admin or Manager accounts.")
             target_role = request.data.get("role")
             if target_role in {UserRole.ADMIN, UserRole.MANAGER}:
                 from rest_framework.exceptions import PermissionDenied
                 raise PermissionDenied("You do not have permission to assign Admin or Manager roles.")
-        return super().update(request, *args, **kwargs)
+        response = super().update(request, *args, **kwargs)
+        user.refresh_from_db(fields=["is_active", "role"])
+        if "is_active" in request.data and user.is_active != was_active:
+            if not user.is_active:
+                _revoke_user_refresh_tokens(user)
+            log_audit(request.user, "user_activated" if user.is_active else "user_deactivated", "User", user.id, {"target_role": user.role})
+        return response
 
     def partial_update(self, request, *args, **kwargs):
-        user = self.get_object()
-        if request.user.role != UserRole.ADMIN:
-            if user.role in {UserRole.ADMIN, UserRole.MANAGER}:
-                from rest_framework.exceptions import PermissionDenied
-                raise PermissionDenied("You do not have permission to modify Admin or Manager accounts.")
-            target_role = request.data.get("role")
-            if target_role in {UserRole.ADMIN, UserRole.MANAGER}:
-                from rest_framework.exceptions import PermissionDenied
-                raise PermissionDenied("You do not have permission to assign Admin or Manager roles.")
-        return super().partial_update(request, *args, **kwargs)
+        kwargs["partial"] = True
+        return self.update(request, *args, **kwargs)
 
     @transaction.atomic
     def destroy(self, request, *args, **kwargs):
@@ -331,9 +355,36 @@ class UserViewSet(viewsets.ModelViewSet):
 
         user.is_active = False
         user.save(update_fields=["is_active", "updated_at"])
+        _revoke_user_refresh_tokens(user)
+        log_audit(request.user, "user_deactivated", "User", user.id, {"target_role": user.role})
 
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=False, methods=["get"], permission_classes=[permissions.IsAuthenticated])
     def me(self, request):
         return Response(UserSerializer(request.user).data)
+
+    @action(detail=True, methods=["post"], url_path="reset-password")
+    def reset_password(self, request, pk=None):
+        target = self.get_object()
+        if not _can_manage(request.user, target):
+            return Response({"detail": "You do not have permission to reset this password."}, status=status.HTTP_403_FORBIDDEN)
+        serializer = PasswordResetSerializer(data=request.data, context={"user": target})
+        serializer.is_valid(raise_exception=True)
+        target.set_password(serializer.validated_data["password"])
+        target.save()
+        _revoke_user_refresh_tokens(target)
+        log_audit(request.user, "user_password_reset", "User", target.id, {"target_role": target.role})
+        return Response(UserSerializer(target).data)
+
+    @action(detail=True, methods=["post"], url_path="reset-cashier-pin")
+    def reset_cashier_pin(self, request, pk=None):
+        target = self.get_object()
+        if target.role != UserRole.CASHIER or not _can_manage(request.user, target):
+            return Response({"detail": "You do not have permission to reset this cashier PIN."}, status=status.HTTP_403_FORBIDDEN)
+        serializer = CashierPinResetSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        target.cashier_pin_hash = make_password(serializer.validated_data["pin"])
+        target.save()
+        log_audit(request.user, "cashier_pin_reset", "User", target.id, {"target_role": target.role})
+        return Response(UserSerializer(target).data)

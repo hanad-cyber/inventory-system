@@ -59,14 +59,14 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
             ref={ref}
             id={selectId}
             className={clsx(
-              "w-full appearance-none text-sm font-normal outline-none transition-all",
+              "w-full appearance-none text-sm font-normal outline-none transition-colors",
               "py-2.5 pr-10",
               leadingIcon ? "pl-10" : "pl-3",
               "rounded-[var(--radius-lg)]",
               "border",
               hasError
-                ? "border-[var(--danger-500)] focus:shadow-[var(--shadow-glow-danger)]"
-                : "border-[var(--border-default)] focus:border-[var(--border-focus)] focus:shadow-[var(--shadow-glow-primary)]",
+                ? "border-[var(--danger-500)] focus:border-[var(--danger-500)] focus-visible:shadow-[var(--shadow-glow-danger)]"
+                : "border-[var(--border-default)] focus:border-[var(--border-focus)] focus-visible:shadow-[var(--shadow-glow-primary)]",
               "bg-[var(--surface-card)]",
               "disabled:opacity-50 disabled:cursor-not-allowed disabled:bg-[var(--gray-50)]",
               className,

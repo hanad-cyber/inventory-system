@@ -36,7 +36,7 @@ export function PaginationControls({
         >
           Previous
         </Button>
-        <span className="min-w-20 text-center text-xs font-semibold text-[var(--text-tertiary)]">
+        <span aria-current="page" className="nx-pagination-current min-w-20 px-2 py-1 text-center text-xs font-semibold">
           Page {page} of {totalPages}
         </span>
         <Button

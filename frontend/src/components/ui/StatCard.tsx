@@ -57,13 +57,6 @@ export function StatCard({
 
   return (
     <div className={clsx("nx-card-static relative overflow-hidden p-5", className)}>
-      <div
-        className="pointer-events-none absolute inset-x-0 top-0 h-px"
-        style={{
-          background:
-            "linear-gradient(90deg, rgba(31,95,170,0) 0%, rgba(31,95,170,0.24) 50%, rgba(31,95,170,0) 100%)",
-        }}
-      />
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <p
@@ -73,7 +66,7 @@ export function StatCard({
             {label}
           </p>
           <p
-            className="mt-2 text-2xl font-bold tracking-tight"
+            className="mt-2 text-[1.7rem] font-bold tracking-tight"
             style={{
               color: "var(--text-primary)",
               fontFamily: "var(--font-display)",
@@ -96,7 +89,7 @@ export function StatCard({
         {icon && (
           <div
             className={clsx(
-              "flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-[var(--radius-lg)] ring-1 ring-black/5",
+              "flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-[var(--radius-md)]",
               styles.iconBg,
               styles.iconText,
             )}

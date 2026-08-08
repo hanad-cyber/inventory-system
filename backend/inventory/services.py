@@ -5,6 +5,7 @@ from django.utils import timezone
 from rest_framework import exceptions
 
 from catalog.models import Product
+from accounts.models import User, UserRole
 from inventory.models import (
     AdjustmentRequest,
     AdjustmentStatus,
@@ -15,6 +16,7 @@ from inventory.models import (
     PurchaseOrderReceipt,
     PurchaseOrderSequence,
     PurchaseOrderStatus,
+    PurchaseOrderNotification,
     StockTakeLine,
     StockTakeSession,
     StockTakeStatus,
@@ -73,6 +75,7 @@ def apply_stock_movement(
     performed_by,
     unit_cost=None,
     reason="",
+    reference_note="",
     reference_type="",
     reference_id=None,
     approved_by=None,
@@ -115,6 +118,7 @@ def apply_stock_movement(
         reference_type=reference_type,
         reference_id=reference_id,
         reason=reason,
+        reference_note=reference_note,
         performed_by=performed_by,
         approved_by=approved_by,
     )
@@ -136,11 +140,12 @@ def apply_stock_movement(
 
 
 @transaction.atomic
-def create_adjustment_request(*, product, delta_qty, reason, requested_by):
+def create_adjustment_request(*, product, delta_qty, reason, note="", requested_by):
     adjustment = AdjustmentRequest.objects.create(
         product=product,
         delta_qty=delta_qty,
         reason=reason,
+        note=note.strip(),
         requested_by=requested_by,
         status=AdjustmentStatus.PENDING,
     )
@@ -151,6 +156,24 @@ def create_adjustment_request(*, product, delta_qty, reason, requested_by):
         adjustment.id,
         {"product_id": str(product.id), "delta_qty": str(delta_qty)},
     )
+    return adjustment
+
+
+@transaction.atomic
+def create_direct_adjustment(*, product, delta_qty, reason, note, performed_by):
+    """Managers/Admins may correct stock immediately; the transaction remains auditable."""
+    adjustment = AdjustmentRequest.objects.create(
+        product=product, delta_qty=delta_qty, reason=reason, note=note.strip(),
+        requested_by=performed_by, reviewed_by=performed_by, reviewed_at=timezone.now(),
+        review_note="Direct adjustment", status=AdjustmentStatus.APPROVED,
+    )
+    apply_stock_movement(
+        product=product, qty_delta=delta_qty, movement_type=StockTransactionType.ADJUSTMENT,
+        performed_by=performed_by, approved_by=performed_by, reason=reason,
+        reference_note=note.strip(), reference_type="adjustment", reference_id=adjustment.id,
+    )
+    log_audit(performed_by, "adjustment_directly_applied", "AdjustmentRequest", adjustment.id,
+              {"product_id": str(product.id), "delta_qty": str(delta_qty)})
     return adjustment
 
 
@@ -294,7 +317,7 @@ def update_purchase_order(
 
 
 @transaction.atomic
-def submit_purchase_order(*, order, submitted_by):
+def submit_purchase_order(*, order, submitted_by, approve_directly=False):
     order = PurchaseOrder.objects.select_for_update().get(id=order.id)
     if order.status != PurchaseOrderStatus.DRAFT:
         raise exceptions.ValidationError({"detail": "Only draft purchase orders can be submitted."})
@@ -322,11 +345,72 @@ def submit_purchase_order(*, order, submitted_by):
                 {"detail": "Every order item must have a valid quantity and unit cost."}
             )
 
-    order.status = PurchaseOrderStatus.ORDERED
-    order.submitted_at = timezone.now()
-    order.save(update_fields=["status", "submitted_at", "updated_at"])
+    now = timezone.now()
+    order.status = PurchaseOrderStatus.ORDERED if approve_directly else PurchaseOrderStatus.PENDING_APPROVAL
+    order.submitted_at = now
+    update_fields = ["status", "submitted_at", "updated_at"]
+    if approve_directly:
+        order.approved_by = submitted_by
+        order.approved_at = now
+        update_fields.extend(["approved_by", "approved_at"])
+    order.save(update_fields=update_fields)
+    if not approve_directly:
+        recipients = User.objects.filter(is_active=True, role__in=[UserRole.MANAGER, UserRole.ADMIN])
+        PurchaseOrderNotification.objects.bulk_create(
+            [PurchaseOrderNotification(recipient=user, purchase_order=order) for user in recipients],
+            ignore_conflicts=True,
+        )
 
-    log_audit(submitted_by, "purchase_order_submitted", "PurchaseOrder", order.id, {"order_no": order.order_no})
+    log_audit(
+        submitted_by,
+        "purchase_order_approved" if approve_directly else "purchase_order_submitted_for_approval",
+        "PurchaseOrder",
+        order.id,
+        {"order_no": order.order_no},
+    )
+    return order
+
+
+@transaction.atomic
+def approve_purchase_order(*, order, approved_by):
+    order = PurchaseOrder.objects.select_for_update().get(id=order.id)
+    if order.status != PurchaseOrderStatus.PENDING_APPROVAL:
+        raise exceptions.ValidationError({"detail": "Only pending approval purchase orders can be approved."})
+    order.status = PurchaseOrderStatus.ORDERED
+    order.approved_by = approved_by
+    order.approved_at = timezone.now()
+    order.save(update_fields=["status", "approved_by", "approved_at", "updated_at"])
+    PurchaseOrderNotification.objects.filter(purchase_order=order).update(is_resolved=True, is_read=True, read_at=timezone.now())
+    log_audit(approved_by, "purchase_order_approved", "PurchaseOrder", order.id, {"order_no": order.order_no})
+    return order
+
+
+@transaction.atomic
+def reject_purchase_order(*, order, rejected_by, reason):
+    order = PurchaseOrder.objects.select_for_update().get(id=order.id)
+    reason = (reason or "").strip()
+    if order.status != PurchaseOrderStatus.PENDING_APPROVAL:
+        raise exceptions.ValidationError({"detail": "Only pending approval purchase orders can be rejected."})
+    if not reason:
+        raise exceptions.ValidationError({"reason": "Enter a rejection reason."})
+    order.status = PurchaseOrderStatus.REJECTED
+    order.rejected_by = rejected_by
+    order.rejected_at = timezone.now()
+    order.rejection_reason = reason
+    order.save(update_fields=["status", "rejected_by", "rejected_at", "rejection_reason", "updated_at"])
+    PurchaseOrderNotification.objects.filter(purchase_order=order).update(is_resolved=True, is_read=True, read_at=timezone.now())
+    log_audit(rejected_by, "purchase_order_rejected", "PurchaseOrder", order.id, {"order_no": order.order_no, "reason": reason})
+    return order
+
+
+@transaction.atomic
+def return_purchase_order_to_draft(*, order, returned_by):
+    order = PurchaseOrder.objects.select_for_update().get(id=order.id)
+    if order.status != PurchaseOrderStatus.REJECTED:
+        raise exceptions.ValidationError({"detail": "Only rejected purchase orders can be returned to draft."})
+    order.status = PurchaseOrderStatus.DRAFT
+    order.save(update_fields=["status", "updated_at"])
+    log_audit(returned_by, "purchase_order_returned_to_draft", "PurchaseOrder", order.id, {"order_no": order.order_no})
     return order
 
 
@@ -546,6 +630,7 @@ def approve_adjustment_request(*, adjustment, reviewed_by, reason=""):
         performed_by=adjustment.requested_by,
         approved_by=reviewed_by,
         reason=adjustment.reason,
+        reference_note=adjustment.note,
         reference_type="adjustment",
         reference_id=adjustment.id,
     )
@@ -643,8 +728,8 @@ def create_stock_take_session(*, title, notes, created_by):
 @transaction.atomic
 def upsert_stock_take_line(*, session, product, counted_qty, notes="", counted_by):
     session = StockTakeSession.objects.select_for_update().get(id=session.id)
-    if session.status in {StockTakeStatus.COMPLETED, StockTakeStatus.CANCELLED}:
-        raise exceptions.ValidationError({"detail": "Completed stock takes cannot be edited."})
+    if session.status not in {StockTakeStatus.DRAFT, StockTakeStatus.IN_PROGRESS}:
+        raise exceptions.ValidationError({"detail": "Only an active stock take can be edited."})
 
     balance, _ = InventoryBalance.objects.select_for_update().get_or_create(
         product=product,
@@ -691,8 +776,8 @@ def upsert_stock_take_line(*, session, product, counted_qty, notes="", counted_b
 @transaction.atomic
 def delete_stock_take_line(*, session, line, deleted_by):
     session = StockTakeSession.objects.select_for_update().get(id=session.id)
-    if session.status in {StockTakeStatus.COMPLETED, StockTakeStatus.CANCELLED}:
-        raise exceptions.ValidationError({"detail": "Completed stock takes cannot be edited."})
+    if session.status not in {StockTakeStatus.DRAFT, StockTakeStatus.IN_PROGRESS}:
+        raise exceptions.ValidationError({"detail": "Only an active stock take can be edited."})
 
     product_id = str(line.product_id)
     line.delete()
@@ -716,6 +801,8 @@ def complete_stock_take_session(*, session, completed_by):
     session = StockTakeSession.objects.select_for_update().get(id=session.id)
     if session.status in {StockTakeStatus.COMPLETED, StockTakeStatus.CANCELLED}:
         raise exceptions.ValidationError({"detail": "This stock take is already closed."})
+    if session.status != StockTakeStatus.PENDING_REVIEW:
+        raise exceptions.ValidationError({"detail": "Submit this stock take for Manager review before completing it."})
 
     lines = list(session.lines.select_related("product").order_by("product__sku"))
     if not lines:
@@ -788,4 +875,35 @@ def complete_stock_take_session(*, session, completed_by):
             "variance": str(session.total_variance_qty),
         },
     )
+    return session
+
+
+@transaction.atomic
+def submit_stock_take_for_review(*, session, submitted_by):
+    session = StockTakeSession.objects.select_for_update().get(id=session.id)
+    if session.status not in {StockTakeStatus.DRAFT, StockTakeStatus.IN_PROGRESS}:
+        raise exceptions.ValidationError({"detail": "Only an active stock take can be submitted for review."})
+    if not session.lines.exists():
+        raise exceptions.ValidationError({"detail": "Add at least one counted product before submitting."})
+    session.status = StockTakeStatus.PENDING_REVIEW
+    session.review_note = ""
+    session.save(update_fields=["status", "review_note", "updated_at"])
+    log_audit(submitted_by, "stock_take_submitted_for_review", "StockTakeSession", session.id)
+    return session
+
+
+@transaction.atomic
+def request_stock_take_recount(*, session, reviewed_by, reason):
+    session = StockTakeSession.objects.select_for_update().get(id=session.id)
+    reason = (reason or "").strip()
+    if session.status != StockTakeStatus.PENDING_REVIEW:
+        raise exceptions.ValidationError({"detail": "Only stock takes pending review can be returned for recount."})
+    if not reason:
+        raise exceptions.ValidationError({"reason": "Enter a recount reason."})
+    session.status = StockTakeStatus.IN_PROGRESS
+    session.reviewed_by = reviewed_by
+    session.reviewed_at = timezone.now()
+    session.review_note = reason
+    session.save(update_fields=["status", "reviewed_by", "reviewed_at", "review_note", "updated_at"])
+    log_audit(reviewed_by, "stock_take_recount_requested", "StockTakeSession", session.id, {"reason": reason})
     return session

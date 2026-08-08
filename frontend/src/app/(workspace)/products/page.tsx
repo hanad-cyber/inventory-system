@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { ChangeEvent, FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { useDebounce } from "@/lib/use-debounce";
+import { hasUnsavedChanges, UNSAVED_CHANGES_MESSAGE } from "@/lib/unsaved-changes";
 import { useRouter } from "next/navigation";
 
 type ProductImportRow = {
@@ -89,6 +90,7 @@ export default function ProductsPage() {
     selling_price: "0",
     reorder_level: "0",
   });
+  const initialFormRef = useRef(form);
 
   // CSV import state
   const [importModalOpen, setImportModalOpen] = useState(false);
@@ -173,6 +175,7 @@ export default function ProductsPage() {
       selling_price: "0",
       reorder_level: "0",
     });
+    initialFormRef.current = { sku: "", name: "", category: "", selling_price: "0", reorder_level: "0" };
     setSkuManuallyEdited(false);
     setFormErrors({});
     setModalOpen(true);
@@ -187,6 +190,7 @@ export default function ProductsPage() {
       selling_price: p.selling_price.toString(),
       reorder_level: p.reorder_level?.toString() || "0",
     });
+    initialFormRef.current = { sku: p.sku, name: p.name, category: p.category || "", selling_price: p.selling_price.toString(), reorder_level: p.reorder_level?.toString() || "0" };
     setSkuManuallyEdited(true);
     setFormErrors({});
     setModalOpen(true);
@@ -251,6 +255,12 @@ export default function ProductsPage() {
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
     void saveProduct();
+  }
+
+  function closeProductModal() {
+    if (saving) return;
+    if (hasUnsavedChanges(form, initialFormRef.current) && !window.confirm(UNSAVED_CHANGES_MESSAGE)) return;
+    setModalOpen(false);
   }
 
   function resetImportDialog() {
@@ -547,7 +557,7 @@ export default function ProductsPage() {
       {/* ── Create/Edit Modal ── */}
       <Modal
         open={modalOpen}
-        onClose={() => setModalOpen(false)}
+        onClose={closeProductModal}
         title={editingId ? "Edit Product" : "Add New Product"}
         subtitle={
           editingId
@@ -559,7 +569,7 @@ export default function ProductsPage() {
           <>
             <Button
               variant="ghost"
-              onClick={() => setModalOpen(false)}
+              onClick={closeProductModal}
               disabled={saving}
             >
               Cancel

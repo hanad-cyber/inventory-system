@@ -6,6 +6,7 @@ const allowedRequestHeaders = new Set([
   "accept",
   "accept-language",
   "content-type",
+  "content-length",
   "cookie",
   "origin",
   "referer",
@@ -17,12 +18,14 @@ const allowedRequestHeaders = new Set([
 const allowedResponseHeaders = new Set([
   "cache-control",
   "content-disposition",
+  "content-length",
   "content-type",
   "etag",
   "expires",
   "last-modified",
   "location",
   "pragma",
+  "x-content-type-options",
   "vary",
 ]);
 
@@ -56,16 +59,9 @@ async function buildRequestBody(request: NextRequest): Promise<ArrayBuffer | und
   if (request.method === "GET" || request.method === "HEAD") {
     return undefined;
   }
-
-  const contentLength = request.headers.get("content-length");
-  const hasBody =
-    request.headers.has("transfer-encoding") ||
-    (contentLength !== null && contentLength !== "0");
-
-  if (!hasBody) {
-    return undefined;
-  }
-
+  // Multipart uploads can be sent with chunked transfer encoding, where a
+  // Content-Length is not available on the incoming Next.js request. Reading
+  // the raw body for every non-GET request preserves those bytes unchanged.
   return request.arrayBuffer();
 }
 
@@ -83,20 +79,17 @@ export async function proxyToBackend(
       redirect: "manual",
     });
 
-    const response = new NextResponse(
-      request.method === "HEAD" ? null : await upstreamResponse.arrayBuffer(),
-      {
-        status: upstreamResponse.status,
-        statusText: upstreamResponse.statusText,
-      },
-    );
-
+    const responseHeaders = new Headers();
     upstreamResponse.headers.forEach((value, key) => {
-      if (!allowedResponseHeaders.has(key.toLowerCase())) {
-        return;
+      if (allowedResponseHeaders.has(key.toLowerCase())) {
+        responseHeaders.set(key, value);
       }
+    });
 
-      response.headers.set(key, value);
+    const response = new NextResponse(request.method === "HEAD" ? null : upstreamResponse.body, {
+      status: upstreamResponse.status,
+      statusText: upstreamResponse.statusText,
+      headers: responseHeaders,
     });
 
     const setCookieHeaders =

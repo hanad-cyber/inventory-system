@@ -27,6 +27,17 @@ class PaymentStatus(models.TextChoices):
     REFUNDED = "refunded", "Refunded"
 
 
+class ReturnStatus(models.TextChoices):
+    COMPLETED = "completed", "Completed"
+
+
+class ReturnExchangeRequestStatus(models.TextChoices):
+    PENDING = "pending", "Pending Manager Approval"
+    APPROVED = "approved", "Approved"
+    REJECTED = "rejected", "Rejected"
+    COMPLETED = "completed", "Completed"
+
+
 class Sale(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     receipt_no = models.CharField(max_length=30, unique=True)
@@ -45,6 +56,7 @@ class Sale(models.Model):
     )
     total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     paid_total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    customer_phone = models.CharField(max_length=32, blank=True, db_index=True)
     idempotency_key = models.CharField(max_length=128, blank=True, null=True, unique=True)
     forced_offline_sync = models.BooleanField(default=False, help_text="True if sale bypassed stock validation during offline sync")
     created_at = models.DateTimeField(auto_now_add=True)
@@ -114,6 +126,82 @@ class DiscountApproval(models.Model):
         ]
 
 
+class DiscountRequestStatus(models.TextChoices):
+    PENDING = "pending", "Pending"
+    APPROVED = "approved", "Approved"
+    REJECTED = "rejected", "Rejected"
+    EXPIRED = "expired", "Expired"
+    CANCELLED = "cancelled", "Cancelled"
+    APPLIED = "applied", "Applied"
+
+
+class DiscountApprovalRequest(models.Model):
+    """A cashier's request for a discount on one exact POS cart.
+
+    The approval action is deliberately not present here.  A later manager/admin
+    workflow can safely review this record without ever exposing credentials at
+    the cashier terminal.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    cashier = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="discount_requests",
+    )
+    pos_session = models.ForeignKey(
+        "accounts.PosSession",
+        on_delete=models.PROTECT,
+        related_name="discount_requests",
+    )
+    cart_fingerprint = models.CharField(max_length=64)
+    cart_subtotal = models.DecimalField(max_digits=12, decimal_places=2)
+    requested_discount = models.DecimalField(max_digits=12, decimal_places=2)
+    final_total = models.DecimalField(max_digits=12, decimal_places=2)
+    reason = models.CharField(max_length=255)
+    status = models.CharField(
+        max_length=20,
+        choices=DiscountRequestStatus.choices,
+        default=DiscountRequestStatus.PENDING,
+    )
+    requested_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="reviewed_discount_requests",
+        blank=True,
+        null=True,
+    )
+    reviewed_at = models.DateTimeField(blank=True, null=True)
+    rejection_reason = models.CharField(max_length=255, blank=True)
+    applied_at = models.DateTimeField(blank=True, null=True)
+    sale = models.OneToOneField(
+        "Sale",
+        on_delete=models.PROTECT,
+        related_name="discount_request",
+        blank=True,
+        null=True,
+    )
+
+    class Meta:
+        ordering = ["-requested_at"]
+        indexes = [
+            models.Index(fields=["cashier", "status", "expires_at"], name="pos_discreq_cashier_status_idx"),
+            models.Index(fields=["status", "requested_at"], name="pos_dreq_status_req_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=Q(cart_subtotal__gt=0), name="discreq_subtotal_positive"),
+            models.CheckConstraint(condition=Q(requested_discount__gt=0), name="discreq_amount_positive"),
+            models.CheckConstraint(condition=Q(final_total__gte=0), name="discreq_final_non_negative"),
+            models.UniqueConstraint(
+                fields=["cashier", "pos_session", "cart_fingerprint"],
+                condition=Q(status=DiscountRequestStatus.PENDING),
+                name="pos_discreq_unique_pending_cart",
+            ),
+        ]
+
+
 class SaleItem(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     sale = models.ForeignKey(Sale, on_delete=models.CASCADE, related_name="items")
@@ -157,6 +245,17 @@ class Return(models.Model):
     cashier = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="processed_returns")
     reason = models.CharField(max_length=255)
     refund_total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    status = models.CharField(max_length=20, choices=ReturnStatus.choices, default=ReturnStatus.COMPLETED)
+    condition = models.CharField(max_length=32, default="sellable")
+    restocked = models.BooleanField(default=True)
+    receipt_confirmed = models.BooleanField(default=True)
+    exchange_sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="exchange_returns", blank=True, null=True)
+    customer_difference = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="approved_returns", blank=True, null=True)
+    approved_at = models.DateTimeField(blank=True, null=True)
+    approval_reason = models.CharField(max_length=255, blank=True)
+    exception_reason = models.CharField(max_length=255, blank=True)
+    completed_at = models.DateTimeField(blank=True, null=True)
     idempotency_key = models.CharField(max_length=128, blank=True, null=True, unique=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -182,6 +281,35 @@ class ReturnItem(models.Model):
         constraints = [
             models.CheckConstraint(condition=Q(qty__gt=0), name="returnitem_qty_positive"),
             models.CheckConstraint(condition=Q(line_refund__gte=0), name="returnitem_line_refund_non_negative"),
+        ]
+
+
+class ReturnExchangeRequest(models.Model):
+    """A reviewed, immutable-in-practice snapshot of a risky return or exchange."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="return_exchange_requests")
+    cashier = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="return_exchange_requests")
+    reason = models.CharField(max_length=255)
+    condition = models.CharField(max_length=32)
+    receipt_confirmed = models.BooleanField(default=True)
+    returned_items = models.JSONField(default=list)
+    replacement_items = models.JSONField(default=list)
+    return_credit = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    replacement_total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    customer_difference = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    status = models.CharField(max_length=20, choices=ReturnExchangeRequestStatus.choices, default=ReturnExchangeRequestStatus.PENDING)
+    reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="reviewed_return_exchange_requests", blank=True, null=True)
+    reviewed_at = models.DateTimeField(blank=True, null=True)
+    rejection_reason = models.CharField(max_length=255, blank=True)
+    completed_return = models.OneToOneField(Return, on_delete=models.PROTECT, related_name="approval_request", blank=True, null=True)
+    requested_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-requested_at"]
+        indexes = [
+            models.Index(fields=["status", "requested_at"], name="pos_retx_status_idx"),
+            models.Index(fields=["cashier", "requested_at"], name="pos_retx_cashier_idx"),
         ]
 
 

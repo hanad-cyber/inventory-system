@@ -11,6 +11,7 @@ class BackupRecord(models.Model):
         WEEKLY = "weekly", "Weekly"
         MONTHLY = "monthly", "Monthly"
         PRE_RESTORE = "pre_restore", "Pre-Restore"
+        NIGHTLY = "nightly", "Nightly"
 
     class Status(models.TextChoices):
         RUNNING = "running", "Running"

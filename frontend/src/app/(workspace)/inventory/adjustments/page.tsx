@@ -44,7 +44,9 @@ export default function AdjustmentsPage() {
     product_id: "",
     delta_qty: "0",
     reason: "",
+    note: "",
   });
+  const [direction, setDirection] = useState<"increase" | "decrease">("decrease");
   const [submitting, setSubmitting] = useState(false);
 
   // Modal for Review
@@ -126,10 +128,10 @@ export default function AdjustmentsPage() {
     try {
       await apiRequest("/adjustments", {
         method: "POST",
-        body: requestForm,
+        body: { ...requestForm, delta_qty: direction === "increase" ? requestForm.delta_qty : `-${requestForm.delta_qty}`, direct: canApproveAdjustment },
       });
       addToast("success", `Adjustment for ${selectedProduct?.name ?? "product"} submitted for manager review`);
-      setRequestForm({ product_id: "", delta_qty: "0", reason: "" });
+      setRequestForm({ product_id: "", delta_qty: "0", reason: "", note: "" });
       setProductSearch("");
       setRequestModalOpen(false);
       await loadData(true);
@@ -432,14 +434,14 @@ export default function AdjustmentsPage() {
             </Button>
             <Button
               onClick={() => {
-                setRequestForm({ product_id: "", delta_qty: "0", reason: "" });
+                setRequestForm({ product_id: "", delta_qty: "0", reason: "", note: "" });
                 setProductSearch("");
                 setRequestModalOpen(true);
               }}
               icon={<Edit3 size={14} />}
               size="sm"
             >
-              New Request
+              New Adjustment
             </Button>
           </div>
         </div>
@@ -466,13 +468,13 @@ export default function AdjustmentsPage() {
       <Modal
         open={requestModalOpen}
         onClose={() => setRequestModalOpen(false)}
-        title="Inventory Correction Request"
-        subtitle="Specify the product and the exact quantity change needed."
+        title="New Manual Adjustment"
+        subtitle="Correct one product after damage, loss, recovery, internal use, or an entry mistake."
         size="md"
         footer={
           <div className="flex justify-between w-full items-center">
             <span className="text-xs text-[var(--text-tertiary)] italic">
-              Note: All requests require manager approval.
+              {canApproveAdjustment ? "This direct adjustment will be recorded immediately." : "Stock will not change until a Manager approves."}
             </span>
             <div className="flex gap-3">
               <Button
@@ -488,7 +490,7 @@ export default function AdjustmentsPage() {
                 loading={submitting}
                 disabled={!requestForm.product_id || Number(requestForm.delta_qty) === 0}
               >
-                Submit for Review
+                {canApproveAdjustment ? "Apply Adjustment" : "Submit for Manager Approval"}
               </Button>
             </div>
           </div>
@@ -571,19 +573,20 @@ export default function AdjustmentsPage() {
             )}
           </div>
 
+          <div className="grid grid-cols-2 gap-2"><button type="button" onClick={() => setDirection("increase")} className={clsx("rounded-lg border p-3 text-sm font-semibold", direction === "increase" && "border-[var(--success-500)] bg-[var(--success-50)]")}>Increase Stock</button><button type="button" onClick={() => setDirection("decrease")} className={clsx("rounded-lg border p-3 text-sm font-semibold", direction === "decrease" && "border-[var(--danger-500)] bg-[var(--danger-50)]")}>Decrease Stock</button></div>
           {/* Step 2: Qty + Preview */}
           <div className="grid gap-4 md:grid-cols-2">
             <Input
-              label="Quantity Change"
+              label="Quantity"
               type="text"
-              placeholder="e.g. -5 or +12"
-              helperText="Negative = loss, positive = gain."
+              placeholder="e.g. 5"
+              helperText="The direction above determines whether stock increases or decreases."
               value={requestForm.delta_qty}
               inputMode="decimal"
               onChange={(e) =>
                 setRequestForm({
                   ...requestForm,
-                  delta_qty: sanitizeNumericInput(e.target.value, { allowNegative: true }),
+                  delta_qty: sanitizeNumericInput(e.target.value, { allowNegative: false }),
                 })
               }
               required
@@ -604,14 +607,14 @@ export default function AdjustmentsPage() {
                       "font-mono text-lg font-bold tabular-nums",
                       Number(requestForm.delta_qty) > 0 ? "text-[var(--success-600)]" : Number(requestForm.delta_qty) < 0 ? "text-[var(--danger-600)]" : "text-[var(--text-primary)]"
                     )}>
-                      {Number(selectedProduct.quantity_on_hand || 0) + Number(requestForm.delta_qty || 0)}
+                      {Number(selectedProduct.quantity_on_hand || 0) + (direction === "increase" ? Number(requestForm.delta_qty || 0) : -Number(requestForm.delta_qty || 0))}
                     </p>
                   </div>
                   <div className={clsx(
                     "ml-auto px-2 py-1 rounded-md text-xs font-bold",
-                    Number(requestForm.delta_qty) > 0 ? "bg-[var(--success-50)] text-[var(--success-700)]" : Number(requestForm.delta_qty) < 0 ? "bg-[var(--danger-50)] text-[var(--danger-700)]" : "bg-[var(--gray-100)] text-[var(--text-tertiary)]"
+                    direction === "increase" ? "bg-[var(--success-50)] text-[var(--success-700)]" : "bg-[var(--danger-50)] text-[var(--danger-700)]"
                   )}>
-                    {Number(requestForm.delta_qty) > 0 ? "+" : ""}{requestForm.delta_qty || 0}
+                    {direction === "increase" ? "+" : "-"}{requestForm.delta_qty || 0}
                   </div>
                 </div>
               ) : (
@@ -621,13 +624,8 @@ export default function AdjustmentsPage() {
           </div>
 
           {/* Step 3: Reason */}
-          <Input
-            label="Reason"
-            placeholder="Explain the adjustment for the reviewing manager..."
-            value={requestForm.reason}
-            onChange={(e) => setRequestForm({ ...requestForm, reason: e.target.value })}
-            required
-          />
+          <Input label="Reason" placeholder="Damaged, Missing, Recovered Stock, Other..." value={requestForm.reason} onChange={(e) => setRequestForm({ ...requestForm, reason: e.target.value })} required />
+          <Input label="Note" placeholder="Explain the unusual correction" helperText="Required when the reason is Other." value={requestForm.note} onChange={(e) => setRequestForm({ ...requestForm, note: e.target.value })} required={requestForm.reason.trim().toLowerCase() === "other"}/>
         </form>
       </Modal>
 

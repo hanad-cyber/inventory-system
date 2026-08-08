@@ -19,6 +19,13 @@ from inventory.models import (
 class StockTransactionSerializer(serializers.ModelSerializer):
     product_name = serializers.CharField(source="product.name", read_only=True)
     product_sku = serializers.CharField(source="product.sku", read_only=True)
+    performed_by_name = serializers.SerializerMethodField()
+    approved_by_name = serializers.SerializerMethodField()
+    movement_label = serializers.SerializerMethodField()
+    source = serializers.SerializerMethodField()
+    business_reference = serializers.SerializerMethodField()
+    previous_stock = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True, allow_null=True)
+    new_stock = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True, allow_null=True)
 
     class Meta:
         model = StockTransaction
@@ -33,10 +40,64 @@ class StockTransactionSerializer(serializers.ModelSerializer):
             "reference_type",
             "reference_id",
             "reason",
+            "reference_note",
             "performed_by",
+            "performed_by_name",
             "approved_by",
+            "approved_by_name",
+            "movement_label",
+            "source",
+            "business_reference",
+            "previous_stock",
+            "new_stock",
             "created_at",
         )
+
+    @staticmethod
+    def _user_name(user):
+        if not user:
+            return None
+        return f"{user.first_name} {user.last_name}".strip() or user.email
+
+    def get_performed_by_name(self, obj):
+        return self._user_name(obj.performed_by)
+
+    def get_approved_by_name(self, obj):
+        return self._user_name(obj.approved_by)
+
+    def get_movement_label(self, obj):
+        if obj.reference_type == "purchase_order":
+            return "Purchase"
+        if obj.reference_type == "exchange_sale":
+            return "Exchange Sale"
+        if obj.reference_type == "return":
+            return "Return"
+        if obj.type == StockTransactionType.SALE:
+            return "Sale"
+        if obj.type == StockTransactionType.RETURN:
+            return "Return"
+        if obj.reference_type == "stock_take":
+            return "Stock Take Correction"
+        if obj.type == StockTransactionType.ISSUE or obj.qty_delta < 0:
+            return "Manual Adjustment Out"
+        if obj.type == StockTransactionType.PURCHASE or obj.qty_delta > 0:
+            return "Manual Adjustment In"
+        return "Adjustment"
+
+    def get_source(self, obj):
+        return {
+            "purchase_order": "Purchase Order",
+            "sale": "POS",
+            "exchange_sale": "POS Exchange",
+            "return": "Return",
+            "stock_take": "Stock Take Correction",
+            "adjustment": "Adjustment Request",
+            "purchase": "Manual Stock In",
+            "issue": "Manual Stock Out",
+        }.get(obj.reference_type, obj.reference_type.replace("_", " ").title() or "Inventory")
+
+    def get_business_reference(self, obj):
+        return self.context.get("business_references", {}).get(str(obj.id))
 
 
 class PurchaseSerializer(serializers.Serializer):
@@ -44,25 +105,41 @@ class PurchaseSerializer(serializers.Serializer):
     qty = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal("0.01"))
     unit_cost = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01"))
     reason = serializers.CharField(required=True, allow_blank=False, max_length=255)
-    reference_no = serializers.CharField(required=False, allow_blank=True)
+    reference_no = serializers.CharField(required=False, allow_blank=True, max_length=255)
+
+    def validate_reason(self, value):
+        if value.strip().lower() == "other":
+            raise serializers.ValidationError("Provide a short explanation when Other is selected.")
+        return value
 
 
 class IssueSerializer(serializers.Serializer):
     product_id = serializers.UUIDField()
     qty = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal("0.01"))
     reason = serializers.CharField(required=True, allow_blank=False, max_length=255)
-    reference_no = serializers.CharField(required=False, allow_blank=True)
+    reference_no = serializers.CharField(required=False, allow_blank=True, max_length=255)
+
+    def validate_reason(self, value):
+        if value.strip().lower() == "other":
+            raise serializers.ValidationError("Provide a short explanation when Other is selected.")
+        return value
 
 
 class AdjustmentCreateSerializer(serializers.Serializer):
     product_id = serializers.UUIDField()
     delta_qty = serializers.DecimalField(max_digits=14, decimal_places=2)
     reason = serializers.CharField()
+    note = serializers.CharField(required=False, allow_blank=True, max_length=1000)
 
     def validate_delta_qty(self, value):
         if value == 0:
             raise serializers.ValidationError("delta_qty cannot be zero")
         return value
+
+    def validate(self, attrs):
+        if attrs["reason"].strip().lower() == "other" and not attrs.get("note", "").strip():
+            raise serializers.ValidationError({"note": "Explain the adjustment when Other is selected."})
+        return attrs
 
 
 class AdjustmentReviewSerializer(serializers.Serializer):
@@ -85,6 +162,7 @@ class AdjustmentRequestSerializer(serializers.ModelSerializer):
             "product_sku",
             "delta_qty",
             "reason",
+            "note",
             "status",
             "requested_by",
             "requested_by_email",
@@ -229,6 +307,8 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
     created_by_email = serializers.SerializerMethodField()
     lines = PurchaseOrderLineSerializer(many=True, read_only=True)
     cancelled_by_email = serializers.EmailField(source="cancelled_by.email", read_only=True)
+    approved_by_email = serializers.EmailField(source="approved_by.email", read_only=True)
+    rejected_by_email = serializers.EmailField(source="rejected_by.email", read_only=True)
     item_count = serializers.SerializerMethodField()
     total_quantity_ordered = serializers.SerializerMethodField()
     total_quantity_received = serializers.SerializerMethodField()
@@ -251,6 +331,13 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             "created_by",
             "created_by_email",
             "submitted_at",
+            "approved_by",
+            "approved_by_email",
+            "approved_at",
+            "rejected_by",
+            "rejected_by_email",
+            "rejected_at",
+            "rejection_reason",
             "received_at",
             "cancelled_at",
             "cancelled_by",
@@ -477,6 +564,17 @@ class PurchaseOrderCancelSerializer(serializers.Serializer):
     )
 
 
+class PurchaseOrderRejectSerializer(serializers.Serializer):
+    reason = serializers.CharField(
+        allow_blank=False,
+        max_length=500,
+        error_messages={
+            "required": "Enter a rejection reason.",
+            "blank": "Enter a rejection reason.",
+        },
+    )
+
+
 class StockTakeLineSerializer(serializers.ModelSerializer):
     product_name = serializers.CharField(source="product.name", read_only=True)
     product_sku = serializers.CharField(source="product.sku", read_only=True)
@@ -507,6 +605,7 @@ class StockTakeLineSerializer(serializers.ModelSerializer):
 class StockTakeSessionBaseSerializer(serializers.ModelSerializer):
     created_by_email = serializers.SerializerMethodField()
     completed_by_email = serializers.SerializerMethodField()
+    reviewed_by_email = serializers.SerializerMethodField()
     remaining_line_count = serializers.SerializerMethodField()
 
     class Meta:
@@ -520,6 +619,10 @@ class StockTakeSessionBaseSerializer(serializers.ModelSerializer):
             "created_by_email",
             "completed_by",
             "completed_by_email",
+            "reviewed_by",
+            "reviewed_by_email",
+            "reviewed_at",
+            "review_note",
             "line_count",
             "counted_line_count",
             "remaining_line_count",
@@ -536,6 +639,9 @@ class StockTakeSessionBaseSerializer(serializers.ModelSerializer):
 
     def get_completed_by_email(self, obj):
         return obj.completed_by.email if obj.completed_by else None
+
+    def get_reviewed_by_email(self, obj):
+        return obj.reviewed_by.email if obj.reviewed_by else None
 
     def get_remaining_line_count(self, obj):
         return max((obj.line_count or 0) - (obj.counted_line_count or 0), 0)

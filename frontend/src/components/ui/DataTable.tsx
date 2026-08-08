@@ -1,6 +1,7 @@
 "use client";
 
 import clsx from "clsx";
+import { getNextSortState, isTableKeyboardActivation, type SortDirection } from "@/lib/table-interactions";
 import { ArrowUpDown } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 
@@ -34,9 +35,11 @@ interface DataTableProps<T> {
   emptyMessage?: string;
   /** Whether to show hover effect on rows */
   hoverable?: boolean;
+  /** Optional persistent selected row, used when a row represents the current item. */
+  selectedRowKey?: string | null;
+  /** Makes the whole row keyboard-accessible and clickable. */
+  onRowClick?: (row: T) => void;
 }
-
-type SortDirection = "asc" | "desc";
 
 /* ═══════════════════════════════════════
    Component
@@ -50,17 +53,16 @@ export function DataTable<T extends object>({
   emptyTitle = "No data yet",
   emptyMessage = "Items will appear here once available.",
   hoverable = true,
+  selectedRowKey = null,
+  onRowClick,
 }: DataTableProps<T>) {
   const [sortCol, setSortCol] = useState<string | null>(null);
   const [sortDir, setSortDir] = useState<SortDirection>("asc");
 
   function handleSort(key: string) {
-    if (sortCol === key) {
-      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
-    } else {
-      setSortCol(key);
-      setSortDir("asc");
-    }
+    const next = getNextSortState(sortCol, sortDir, key);
+    setSortCol(next.column);
+    setSortDir(next.direction);
   }
 
   const sortedData = useMemo(() => {
@@ -93,7 +95,7 @@ export function DataTable<T extends object>({
   // Empty state
   if (!data.length) {
     return (
-      <div className="flex flex-col items-center justify-center py-12 px-4 text-center">
+      <div className="flex flex-col items-center justify-center py-8 px-4 text-center">
         {emptyIcon && (
           <div
             className="mb-3"
@@ -119,7 +121,7 @@ export function DataTable<T extends object>({
   }
 
   return (
-    <div className="overflow-x-auto rounded-[var(--radius-lg)] border border-[var(--border-subtle)]">
+    <div className="nx-table-shell overflow-x-auto">
       <table className="w-full text-sm" style={{ borderCollapse: "separate", borderSpacing: 0 }}>
         <thead>
           <tr>
@@ -127,8 +129,8 @@ export function DataTable<T extends object>({
               <th
                 key={col.key}
                 className={clsx(
-                  "sticky top-0 z-10 px-3 py-2.5 text-xs font-semibold uppercase tracking-wider whitespace-nowrap",
-                  col.sortable && "cursor-pointer select-none",
+                  "nx-table-header-cell sticky top-0 z-10 px-3 py-2.5 text-xs font-semibold uppercase tracking-wider whitespace-nowrap",
+                  col.sortable && "cursor-pointer select-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--border-focus)]",
                   col.align === "right"
                     ? "text-right"
                     : col.align === "center"
@@ -136,12 +138,17 @@ export function DataTable<T extends object>({
                       : "text-left",
                 )}
                 style={{
-                  color: "var(--text-tertiary)",
-                  borderBottom: "1px solid var(--border-default)",
-                  background: "var(--surface-raised)",
                   width: col.width,
                 }}
                 onClick={col.sortable ? () => handleSort(col.key) : undefined}
+                tabIndex={col.sortable ? 0 : undefined}
+                aria-sort={col.sortable ? (sortCol === col.key ? (sortDir === "asc" ? "ascending" : "descending") : "none") : undefined}
+                onKeyDown={col.sortable ? (event) => {
+                  if (isTableKeyboardActivation(event.key)) {
+                    event.preventDefault();
+                    handleSort(col.key);
+                  }
+                } : undefined}
               >
                 <span className="inline-flex items-center gap-1">
                   {col.header}
@@ -166,9 +173,20 @@ export function DataTable<T extends object>({
             <tr
               key={rowKey(row)}
               className={clsx(
-                "transition-colors",
-                hoverable && "hover:bg-[var(--gray-50)]",
+                "nx-table-row transition-colors",
+                hoverable && "nx-table-row--hoverable",
+                selectedRowKey === rowKey(row) && "nx-table-row--selected",
+                onRowClick && "nx-table-row--clickable cursor-pointer",
               )}
+              tabIndex={onRowClick ? 0 : undefined}
+              aria-selected={selectedRowKey === rowKey(row) || undefined}
+              onClick={onRowClick ? () => onRowClick(row) : undefined}
+              onKeyDown={onRowClick ? (event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  onRowClick(row);
+                }
+              } : undefined}
               style={{
                 transitionDuration: "var(--duration-fast)",
               }}
@@ -177,7 +195,7 @@ export function DataTable<T extends object>({
                 <td
                   key={col.key}
                   className={clsx(
-                    "px-3 py-3 whitespace-nowrap align-middle",
+                    "nx-table-cell px-3 py-3 whitespace-nowrap align-middle",
                     col.align === "right"
                       ? "text-right"
                       : col.align === "center"
@@ -186,7 +204,6 @@ export function DataTable<T extends object>({
                   )}
                   style={{
                     color: "var(--text-primary)",
-                    borderBottom: "1px solid var(--border-subtle)",
                   }}
                 >
                   {col.render

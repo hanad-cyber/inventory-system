@@ -73,6 +73,11 @@ const statusConfig: Record<string, { icon: React.ReactNode; label: string; class
     label: "In Progress",
     classes: "bg-[var(--primary-50)] text-[var(--primary-700)] ring-[var(--primary-200)]",
   },
+  pending_review: {
+    icon: <FileClock size={12} />,
+    label: "Pending Review",
+    classes: "bg-[var(--warning-50)] text-[var(--warning-700)] ring-[var(--warning-200)]",
+  },
   completed: {
     icon: <CheckCircle2 size={12} />,
     label: "Completed",
@@ -97,7 +102,8 @@ function StatusBadge({ status }: { status: StockTakeStatus }) {
 export default function StockTakePage() {
   const { addToast } = useToast();
   const { hasPermission } = useWorkspaceAccess();
-  const canManageInventory = hasPermission("manage_inventory");
+  const canManageStockTake = hasPermission("manage_stock_take");
+  const canCompleteStockTake = hasPermission("complete_stock_take");
 
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -219,7 +225,8 @@ export default function StockTakePage() {
       ? Math.round((activeSession.counted_line_count / activeSession.line_count) * 100)
       : 0;
   const varianceValue = Number(activeSession?.total_variance_qty ?? 0);
-  const isSessionActive = activeSession && !["completed", "cancelled"].includes(activeSession.status);
+  const isSessionActive = activeSession && ["draft", "in_progress"].includes(activeSession.status);
+  const isPendingReview = activeSession?.status === "pending_review";
 
   // Global stats from all sessions
   const globalStats = useMemo(() => {
@@ -369,7 +376,7 @@ export default function StockTakePage() {
     }
 
     const confirmed = window.confirm(
-      `Complete "${activeSession.title}"? This will post ${activeSession.line_count} inventory adjustment(s). This action cannot be undone.`
+      `Approve and complete "${activeSession.title}"? This will update inventory quantities to match the approved physical count.`
     );
     if (!confirmed) return;
 
@@ -384,6 +391,30 @@ export default function StockTakePage() {
     } finally {
       setCompleting(false);
     }
+  }
+
+  async function submitForReview() {
+    if (!selectedSessionId) return;
+    setCompleting(true);
+    try {
+      const session = await api.submitStockTakeSession(selectedSessionId);
+      setActiveSession(session); await loadSessions(true);
+      addToast("success", "Stock take submitted. Waiting for Manager review.");
+    } catch (err) { addToast("error", getErrorMessage(err)); }
+    finally { setCompleting(false); }
+  }
+
+  async function requestRecount() {
+    if (!selectedSessionId) return;
+    const reason = window.prompt("Explain what needs to be recounted:");
+    if (!reason?.trim()) return;
+    setCompleting(true);
+    try {
+      const session = await api.requestStockTakeRecount(selectedSessionId, reason);
+      setActiveSession(session); await loadSessions(true);
+      addToast("success", "Recount requested. The clerk can update the count.");
+    } catch (err) { addToast("error", getErrorMessage(err)); }
+    finally { setCompleting(false); }
   }
 
   // ── Session history columns ──
@@ -639,7 +670,7 @@ export default function StockTakePage() {
                 size="sm"
                 icon={<Plus size={14} />}
                 onClick={() => setSessionModalOpen(true)}
-                disabled={!canManageInventory}
+                disabled={!canManageStockTake}
               >
                 New Session
               </Button>
@@ -695,24 +726,27 @@ export default function StockTakePage() {
                       </div>
                     </div>
                   </div>
-                  {isSessionActive && (
+                  {(isSessionActive || (isPendingReview && canCompleteStockTake)) && (
                     <div className="flex items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--gray-25)] px-4 py-3">
                       <div className="text-xs text-[var(--text-tertiary)]">
                         {pendingLines.length > 0
                           ? `${pendingLines.length} product(s) still need counts before completing`
-                          : "All products counted  -  ready to complete"}
+                          : "All products counted  -  ready for Manager review"}
                       </div>
+                      <div className="flex gap-2">
+                      {isPendingReview && canCompleteStockTake && <Button type="button" variant="ghost" size="sm" onClick={() => void requestRecount()} disabled={completing}>Request recount</Button>}
                       <Button
                         type="button"
-                        variant="success"
+                        variant={canCompleteStockTake ? "success" : "primary"}
                         size="sm"
                         icon={<CheckCircle2 size={14} />}
-                        onClick={() => void completeSession()}
+                        onClick={() => void (isPendingReview && canCompleteStockTake ? completeSession() : submitForReview())}
                         loading={completing}
-                        disabled={!canManageInventory || pendingLines.length > 0 || !activeSession.line_count}
+                        disabled={pendingLines.length > 0 || !activeSession.line_count || (isPendingReview ? !canCompleteStockTake : !canManageStockTake)}
                       >
-                        Complete
+                        {isPendingReview && canCompleteStockTake ? "Approve and Update Inventory" : "Submit for Manager Review"}
                       </Button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -842,7 +876,7 @@ export default function StockTakePage() {
                           variant="primary"
                           icon={<Scale size={14} />}
                           loading={savingLine}
-                          disabled={!canManageInventory || !lineForm.product_id}
+                          disabled={!canManageStockTake || !lineForm.product_id}
                         >
                           {activeLine ? "Update Count" : "Save Count"}
                         </Button>
@@ -923,7 +957,7 @@ export default function StockTakePage() {
                   className="mt-5"
                   icon={<Plus size={14} />}
                   onClick={() => setSessionModalOpen(true)}
-                  disabled={!canManageInventory}
+                  disabled={!canManageStockTake}
                 >
                   New Session
                 </Button>

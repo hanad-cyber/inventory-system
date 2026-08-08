@@ -1,5 +1,6 @@
 ﻿import type { PurchaseOrder, StockTakeSession } from "@/lib/types";
 
+
 function normalizeApiBaseUrl(rawValue?: string): string {
   const value = rawValue?.trim();
   if (!value) {
@@ -136,11 +137,17 @@ export function buildApiUrl(path: string, params?: Record<string, QueryValue>): 
 }
 
 function buildConnectionErrorMessage(): string {
-  if (isAbsoluteUrl(API_BASE_URL)) {
-    return `Cannot reach API at ${API_BASE_URL}. Ensure backend is running and CORS allows the frontend origin.`;
-  }
+  return "Connection unavailable. Check your network and try again.";
+}
 
-  return `Cannot reach API at ${API_BASE_URL}. Ensure backend is running and the frontend proxy can reach it.`;
+function safeStatusMessage(status: number): string {
+  const messages: Record<number, string> = { 400: "Please review the information and try again.", 401: "Your session has ended. Please sign in again.", 403: "You do not have permission to perform this action.", 404: "The requested item is no longer available. Refresh and try again.", 409: "This item has already been processed or changed. Refresh and try again.", 429: "Too many requests were sent. Please wait a moment and try again." };
+  return messages[status] ?? (status >= 500 ? "The action could not be completed. Please try again." : "Something went wrong. Please try again.");
+}
+
+function normalizeUserFacingError(message: string, fallback: string): string {
+  const trimmed = message.trim();
+  return trimmed && !/\b(traceback|exception|stack trace|sql|database error|internal server error|request failed|http \d{3}|at \/|file \/)\b/i.test(trimmed) && trimmed.length <= 300 ? trimmed : fallback;
 }
 
 function readErrorMessage(payload: unknown, fallback: string): string {
@@ -174,6 +181,24 @@ function readErrorMessage(payload: unknown, fallback: string): string {
   }
 
   return fallback;
+}
+
+async function readResponseError(res: Response, fallback: string): Promise<string> {
+  const raw = await res.text().catch(() => "");
+  if (!raw) {
+    return fallback;
+  }
+
+  try {
+    return readErrorMessage(JSON.parse(raw), fallback);
+  } catch {
+    // Django debug pages and reverse-proxy HTML must never be shown in a
+    // manager approval modal or any other user-facing toast.
+    if (/^\s*<!doctype html|^\s*<html/i.test(raw)) {
+      return fallback;
+    }
+    return normalizeUserFacingError(raw, fallback);
+  }
 }
 
 function readCookie(name: string): string | null {
@@ -315,9 +340,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   }
 
   if (!res.ok) {
-    const payload = await res.json().catch(() => null);
-    const message = readErrorMessage(payload, `Request failed (${res.status})`);
-    throw new Error(message);
+    throw new Error(await readResponseError(res, safeStatusMessage(res.status)));
   }
 
   if (res.status === 204) {
@@ -336,9 +359,7 @@ export async function apiBlobRequest(path: string, options: RequestOptions = {})
   }
 
   if (!res.ok) {
-    const payload = await res.json().catch(() => null);
-    const message = readErrorMessage(payload, `Request failed (${res.status})`);
-    throw new Error(message);
+    throw new Error(await readResponseError(res, safeStatusMessage(res.status)));
   }
 
   const contentDisposition = res.headers.get("content-disposition") || "";
@@ -346,6 +367,47 @@ export async function apiBlobRequest(path: string, options: RequestOptions = {})
   return {
     blob: await res.blob(),
     filename: filenameMatch?.[1] || "inventory-backup.zip",
+  };
+}
+
+function filenameFromContentDisposition(contentDisposition: string, fallback: string): string {
+  const filenameMatch = contentDisposition.match(/filename\*?=(?:UTF-8''|\")?([^\";]+)/i);
+  return filenameMatch?.[1] ? decodeURIComponent(filenameMatch[1].trim()) : fallback;
+}
+
+function hasZipSignature(bytes: ArrayBuffer): boolean {
+  const signature = new Uint8Array(bytes.slice(0, 4));
+  return signature.length === 4 && signature[0] === 0x50 && signature[1] === 0x4b && [0x03, 0x05, 0x07].includes(signature[2]);
+}
+
+async function apiZipDownload(path: string): Promise<{ blob: Blob; filename: string }> {
+  let res: Response;
+  try {
+    res = await performRequest(path, {}, true);
+  } catch {
+    throw new Error(buildConnectionErrorMessage());
+  }
+
+  if (!res.ok) {
+    throw new Error(await readResponseError(res, safeStatusMessage(res.status)));
+  }
+
+  const bytes = await res.arrayBuffer();
+  const contentLengthHeader = res.headers.get("content-length");
+  const declaredLength = contentLengthHeader === null ? null : Number(contentLengthHeader);
+  if (declaredLength !== null && Number.isFinite(declaredLength) && declaredLength >= 0 && bytes.byteLength !== declaredLength) {
+    throw new Error("Backup download was incomplete. Please try again.");
+  }
+  if (!hasZipSignature(bytes)) {
+    throw new Error("Backup download did not return a ZIP package. Please try again or contact an administrator.");
+  }
+
+  return {
+    blob: new Blob([bytes], { type: "application/zip" }),
+    filename: filenameFromContentDisposition(
+      res.headers.get("content-disposition") || "",
+      "inventory-backup.zip",
+    ),
   };
 }
 
@@ -458,6 +520,8 @@ export const api = {
         all: number;
         cancelled: number;
         draft: number;
+        pending_approval: number;
+        rejected: number;
         ordered: number;
         partially_received: number;
         received: number;
@@ -468,6 +532,14 @@ export const api = {
         page_size: filters.pageSize,
         q: filters.q,
         status: filters.status,
+      }),
+    ),
+  pendingPurchaseOrderApprovals: () =>
+    apiRequest<PurchaseOrder[] | { results: PurchaseOrder[]; count: number }>(
+      buildApiPath("/purchase-orders", {
+        status: "pending_approval",
+        approval_queue: "1",
+        page_size: 100,
       }),
     ),
   createPurchaseOrder: (payload: {
@@ -495,6 +567,19 @@ export const api = {
     }),
   submitPurchaseOrder: (orderId: string) =>
     apiRequest<PurchaseOrder>(`/purchase-orders/${orderId}/submit`, {
+      method: "POST",
+    }),
+  approvePurchaseOrder: (orderId: string) =>
+    apiRequest<PurchaseOrder>(`/purchase-orders/${orderId}/approve`, {
+      method: "POST",
+    }),
+  rejectPurchaseOrder: (orderId: string, reason: string) =>
+    apiRequest<PurchaseOrder>(`/purchase-orders/${orderId}/reject`, {
+      method: "POST",
+      body: { reason },
+    }),
+  returnPurchaseOrderToDraft: (orderId: string) =>
+    apiRequest<PurchaseOrder>(`/purchase-orders/${orderId}/return-to-draft`, {
       method: "POST",
     }),
   deletePurchaseOrder: (orderId: string) =>
@@ -563,6 +648,10 @@ export const api = {
     apiRequest<StockTakeSession>(`/stock-takes/${sessionId}/complete`, {
       method: "POST",
     }),
+  submitStockTakeSession: (sessionId: string) =>
+    apiRequest<StockTakeSession>(`/stock-takes/${sessionId}/submit`, { method: "POST" }),
+  requestStockTakeRecount: (sessionId: string, reason: string) =>
+    apiRequest<StockTakeSession>(`/stock-takes/${sessionId}/request-recount`, { method: "POST", body: { reason } }),
   backupPolicy: () => apiRequest<BackupPolicy>("/backups/policy"),
   backups: () => apiRequest<BackupRecord[]>("/backups"),
   createBackup: (payload: { backup_type?: BackupRecord["backup_type"] } = {}) =>
@@ -570,7 +659,7 @@ export const api = {
       method: "POST",
       body: payload,
     }),
-  downloadBackup: (backupId: string) => apiBlobRequest(`/backups/${backupId}/download`),
+  downloadBackup: (backupId: string) => apiZipDownload(`/backups/${backupId}/download`),
   validateBackup: (file: File) => {
     const formData = new FormData();
     formData.set("file", file);
@@ -579,4 +668,5 @@ export const api = {
       body: formData,
     });
   },
+  clearFailedBackups: () => apiRequest<{ deleted_files: number; deleted_records: number; recovered_bytes: number }>("/backups/failed", { method: "DELETE" }),
 };

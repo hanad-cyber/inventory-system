@@ -7,10 +7,13 @@ from .views import (
     AuditTrailView,
     IssueTransactionView,
     PurchaseOrderCancelView,
+    PurchaseOrderApproveView,
     PurchaseOrderCollectionView,
     PurchaseOrderDetailView,
     PurchaseOrderLineDeleteView,
     PurchaseOrderReceiveView,
+    PurchaseOrderRejectView,
+    PurchaseOrderReturnToDraftView,
     PurchaseOrderSubmitView,
     PurchaseTransactionView,
     StockTakeCompleteView,
@@ -18,6 +21,8 @@ from .views import (
     StockTakeLineView,
     StockTakeSessionCollectionView,
     StockTakeSessionDetailView,
+    StockTakeSubmitView,
+    StockTakeRecountView,
     TransactionListView,
 )
 
@@ -28,6 +33,9 @@ urlpatterns = [
     path("purchase-orders", PurchaseOrderCollectionView.as_view(), name="purchase-orders-list"),
     path("purchase-orders/<uuid:order_id>", PurchaseOrderDetailView.as_view(), name="purchase-orders-detail"),
     path("purchase-orders/<uuid:order_id>/submit", PurchaseOrderSubmitView.as_view(), name="purchase-orders-submit"),
+    path("purchase-orders/<uuid:order_id>/approve", PurchaseOrderApproveView.as_view(), name="purchase-orders-approve"),
+    path("purchase-orders/<uuid:order_id>/reject", PurchaseOrderRejectView.as_view(), name="purchase-orders-reject"),
+    path("purchase-orders/<uuid:order_id>/return-to-draft", PurchaseOrderReturnToDraftView.as_view(), name="purchase-orders-return-to-draft"),
     path("purchase-orders/<uuid:order_id>/receive", PurchaseOrderReceiveView.as_view(), name="purchase-orders-receive"),
     path("purchase-orders/<uuid:order_id>/cancel", PurchaseOrderCancelView.as_view(), name="purchase-orders-cancel"),
     path(
@@ -47,5 +55,7 @@ urlpatterns = [
         name="stock-takes-line-delete",
     ),
     path("stock-takes/<uuid:session_id>/complete", StockTakeCompleteView.as_view(), name="stock-takes-complete"),
+    path("stock-takes/<uuid:session_id>/submit", StockTakeSubmitView.as_view(), name="stock-takes-submit"),
+    path("stock-takes/<uuid:session_id>/request-recount", StockTakeRecountView.as_view(), name="stock-takes-request-recount"),
     path("audit-trail", AuditTrailView.as_view(), name="audit-trail"),
 ]

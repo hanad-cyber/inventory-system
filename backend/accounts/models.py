@@ -25,6 +25,14 @@ ROLE_PERMISSIONS = {
         "manage_catalog",
         "view_inventory",
         "manage_inventory",
+        "create_adjustment",
+        "manage_stock_take",
+        "complete_stock_take",
+        "view_purchase_orders",
+        "create_purchase_order",
+        "approve_purchase_order",
+        "receive_purchase_order",
+        "cancel_purchase_order",
         "approve_adjustment",
         "approve_discount",
         "manage_suppliers",
@@ -34,7 +42,11 @@ ROLE_PERMISSIONS = {
     UserRole.CLERK: [
         "view_catalog",
         "view_inventory",
-        "manage_inventory",
+        "create_adjustment",
+        "manage_stock_take",
+        "view_purchase_orders",
+        "create_purchase_order",
+        "receive_purchase_order",
         "manage_suppliers"
     ],
     UserRole.CASHIER: [
@@ -65,7 +77,7 @@ class User(AbstractUser):
     updated_at = models.DateTimeField(auto_now=True)
 
     USERNAME_FIELD = "email"
-    REQUIRED_FIELDS = ["username"]
+    REQUIRED_FIELDS = []
 
     def save(self, *args, **kwargs):
         security_fields = ("password", "cashier_pin_hash", "approval_pin_hash", "role", "is_active")
@@ -110,6 +122,16 @@ class User(AbstractUser):
 
         if self.email:
             self.email = self.email.lower().strip()
+        if not self.username and self.email:
+            # Django's inherited username remains an internal compatibility
+            # field; staff never see or manage it.
+            base_username = self.email.split("@", 1)[0][:140] or "user"
+            candidate = base_username
+            suffix = 2
+            while type(self).objects.exclude(pk=self.pk).filter(username=candidate).exists():
+                candidate = f"{base_username[:130]}-{suffix}"
+                suffix += 1
+            self.username = candidate
         super().save(*args, **kwargs)
 
         if revoke_pos_sessions:

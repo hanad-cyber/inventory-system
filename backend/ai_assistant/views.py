@@ -21,7 +21,10 @@ class AIInsightsView(APIView):
 
         low_stock = list(
             InventoryBalance.objects.select_related("product")
-            .filter(quantity_on_hand__lte=F("product__reorder_level"))
+            .filter(
+                product__reorder_level__gt=0,
+                quantity_on_hand__lte=F("product__reorder_level"),
+            )
             .values(
                 "product_id",
                 "product__sku",
@@ -63,6 +66,8 @@ class ReorderSuggestionView(APIView):
 
         for balance in balances:
             product = balance.product
+            if product.reorder_level <= 0:
+                continue
             if balance.quantity_on_hand > product.reorder_level:
                 continue
 

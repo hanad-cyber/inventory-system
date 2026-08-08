@@ -60,6 +60,7 @@ class DashboardAnalyticsView(APIView):
 
         total_products = Product.objects.filter(is_active=True).count()
         low_stock_count = inventory_qs.filter(
+            product__reorder_level__gt=0,
             quantity_on_hand__lte=F("product__reorder_level")
         ).count()
         current_stock = (
@@ -118,6 +119,7 @@ class DashboardAnalyticsView(APIView):
             },
             "low_stock_products": list(
                 inventory_qs.filter(
+                    product__reorder_level__gt=0,
                     quantity_on_hand__lte=F("product__reorder_level")
                 )
                 .values(

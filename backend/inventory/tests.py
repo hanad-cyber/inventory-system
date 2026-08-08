@@ -7,16 +7,17 @@ from rest_framework.test import APITestCase
 
 from accounts.models import User, UserRole
 from catalog.models import Product, Supplier
-from inventory.models import InventoryBalance, PurchaseOrderStatus
+from inventory.models import InventoryBalance, PurchaseOrderStatus, StockTransactionType
+from inventory.services import apply_stock_movement
 
 
 class InventoryTransactionTests(APITestCase):
     def setUp(self):
         self.user = User.objects.create_user(
-            email="clerk@example.com",
-            username="clerk",
+            email="manager-inventory@example.com",
+            username="manager-inventory",
             password="StrongPass123!",
-            role=UserRole.CLERK,
+            role=UserRole.MANAGER,
         )
         self.product = Product.objects.create(
             sku="SKU-1",
@@ -48,6 +49,10 @@ class InventoryTransactionTests(APITestCase):
 
         balance = InventoryBalance.objects.get(product=self.product)
         self.assertEqual(balance.quantity_on_hand, Decimal("6"))
+        issue_transaction = self.product.stock_transactions.get(type=StockTransactionType.ISSUE)
+        self.assertEqual(issue_transaction.unit_cost, Decimal("50"))
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.avg_cost, Decimal("50"))
 
     def test_prevent_negative_stock(self):
         issue = self.client.post(
@@ -56,6 +61,90 @@ class InventoryTransactionTests(APITestCase):
             format="json",
         )
         self.assertEqual(issue.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_manual_movement_requires_reason_and_other_explanation(self):
+        missing = self.client.post(
+            "/api/v1/transactions/purchase",
+            {"product_id": str(self.product.id), "qty": "1", "unit_cost": "5"},
+            format="json",
+        )
+        self.assertEqual(missing.status_code, status.HTTP_400_BAD_REQUEST)
+        unexplained = self.client.post(
+            "/api/v1/transactions/purchase",
+            {"product_id": str(self.product.id), "qty": "1", "unit_cost": "5", "reason": "Other"},
+            format="json",
+        )
+        self.assertEqual(unexplained.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_manual_reference_and_audit_details_are_returned(self):
+        response = self.client.post(
+            "/api/v1/transactions/purchase",
+            {
+                "product_id": str(self.product.id),
+                "qty": "3",
+                "unit_cost": "5",
+                "reason": "Opening Stock",
+                "reference_no": "COUNT-2026-08",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        history = self.client.get("/api/v1/transactions")
+        movement = history.data["results"][0]
+        self.assertEqual(movement["movement_label"], "Manual Adjustment In")
+        self.assertEqual(movement["reference_note"], "COUNT-2026-08")
+        self.assertEqual(movement["previous_stock"], "0.00")
+        self.assertEqual(movement["new_stock"], "3.00")
+        self.assertEqual(movement["performed_by_name"], self.user.email)
+
+    def test_business_labels_search_and_type_filters(self):
+        apply_stock_movement(
+            product=self.product,
+            qty_delta=Decimal("10"),
+            movement_type=StockTransactionType.PURCHASE,
+            performed_by=self.user,
+            unit_cost=Decimal("5"),
+            reason="Supplier delivery",
+            reference_type="purchase_order",
+        )
+        apply_stock_movement(
+            product=self.product,
+            qty_delta=Decimal("-2"),
+            movement_type=StockTransactionType.SALE,
+            performed_by=self.user,
+            reason="Sale test",
+            reference_type="sale",
+        )
+        apply_stock_movement(
+            product=self.product,
+            qty_delta=Decimal("1"),
+            movement_type=StockTransactionType.RETURN,
+            performed_by=self.user,
+            reason="Return test",
+            reference_type="return",
+        )
+        labels = {item["movement_label"] for item in self.client.get("/api/v1/transactions").data["results"]}
+        self.assertTrue({"Purchase", "Sale", "Return"}.issubset(labels))
+        purchases = self.client.get("/api/v1/transactions?type_group=purchase&search=SKU-1")
+        self.assertEqual(purchases.data["count"], 1)
+        self.assertEqual(purchases.data["results"][0]["movement_label"], "Purchase")
+        no_match = self.client.get("/api/v1/transactions?search=does-not-exist")
+        self.assertEqual(no_match.data["count"], 0)
+
+    def test_cashier_cannot_post_manual_movements(self):
+        cashier = User.objects.create_user(
+            email="cashier-inventory@example.com",
+            username="cashier-inventory",
+            password="StrongPass123!",
+            role=UserRole.CASHIER,
+        )
+        self.client.force_authenticate(cashier)
+        response = self.client.post(
+            "/api/v1/transactions/purchase",
+            {"product_id": str(self.product.id), "qty": "1", "unit_cost": "5", "reason": "Opening Stock"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
 
     def test_inventory_balance_cannot_be_forced_negative(self):
         balance = InventoryBalance.objects.get(product=self.product)
@@ -117,6 +206,10 @@ class StockTakeAPITests(APITestCase):
         self.assertEqual(line_response.data["counted_line_count"], 1)
         self.assertEqual(line_response.data["total_variance_qty"], "-3.00")
 
+        submit_response = self.client.post(f"/api/v1/stock-takes/{session_id}/submit", {}, format="json")
+        self.assertEqual(submit_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(submit_response.data["status"], "pending_review")
+
         complete_response = self.client.post(
             f"/api/v1/stock-takes/{session_id}/complete",
             {},
@@ -148,6 +241,8 @@ class StockTakeAPITests(APITestCase):
         )
 
         InventoryBalance.objects.filter(product=self.product).update(quantity_on_hand=Decimal("12"))
+
+        self.client.post(f"/api/v1/stock-takes/{session_id}/submit", {}, format="json")
 
         complete_response = self.client.post(
             f"/api/v1/stock-takes/{session_id}/complete",

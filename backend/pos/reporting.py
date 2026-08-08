@@ -45,6 +45,45 @@ def _allocate(total, items):
     return allocations
 
 
+def get_return_financials(return_record):
+    """Return the distinct financial amounts represented by a completed return.
+
+    ``refund_total`` is always the credit for the returned goods.  It is only
+    cash paid back when there is no replacement sale.  An exchange records the
+    difference between that credit and the replacement sale separately.
+    """
+    return_credit = _money(return_record.refund_total)
+    replacement_value = _money(
+        return_record.exchange_sale.total if return_record.exchange_sale_id else 0
+    )
+    difference = _money(return_record.customer_difference)
+    return {
+        "return_credit": return_credit,
+        "replacement_value": replacement_value,
+        "cash_refund": return_credit if not return_record.exchange_sale_id else max(-difference, Decimal("0.00")),
+        "customer_additional_payment": max(difference, Decimal("0.00")),
+    }
+
+
+def _allocate_return_amount(total, items):
+    """Allocate an exchange-level amount across its returned merchandise."""
+    total = _money(total)
+    credit_total = sum((item.line_refund for item in items), Decimal("0.00"))
+    if not items or credit_total <= 0:
+        return {item.id: Decimal("0.00") for item in items}
+
+    allocations = {}
+    allocated = Decimal("0.00")
+    for index, item in enumerate(items):
+        if index == len(items) - 1:
+            amount = total - allocated
+        else:
+            amount = _money(total * item.line_refund / credit_total)
+            allocated += amount
+        allocations[item.id] = amount
+    return allocations
+
+
 def _revenue_bucket(moment, grouping):
     local_moment = timezone.localtime(moment)
     if grouping == "hour":
@@ -105,8 +144,8 @@ def build_sales_activity(*, start, end, product=None, revenue_grouping="day"):
         ).order_by("id"),
     )
     returns = list(
-        _apply_window(Return.objects.all(), start, end)
-        .select_related("sale", "cashier")
+        _apply_window(Return.objects.filter(status="completed"), start, end)
+        .select_related("sale", "cashier", "exchange_sale")
         .prefetch_related(return_items_prefetch)
         .order_by("created_at", "id")
     )
@@ -114,7 +153,8 @@ def build_sales_activity(*, start, end, product=None, revenue_grouping="day"):
     units_sold = Decimal("0")
     units_returned = Decimal("0")
     gross_revenue = Decimal("0.00")
-    refund_total = Decimal("0.00")
+    return_credit_total = Decimal("0.00")
+    cash_refund_total = Decimal("0.00")
     sales_ids = set()
     sales_over_time = defaultdict(
         lambda: {
@@ -144,18 +184,22 @@ def build_sales_activity(*, start, end, product=None, revenue_grouping="day"):
     report_rows = []
     included_sale_item_ids = set()
     returns_by_sale_item = defaultdict(
-        lambda: {"qty": Decimal("0"), "refund": Decimal("0.00")}
+        lambda: {"qty": Decimal("0"), "return_credit": Decimal("0.00"), "cash_refund": Decimal("0.00")}
     )
 
     for return_record in returns:
         return_items = list(return_record.items.all())
+        financials = get_return_financials(return_record)
+        cash_refund_allocations = _allocate_return_amount(financials["cash_refund"], return_items)
         for item in return_items:
             if product is not None and item.sale_item.product_id != product.id:
                 continue
             returns_by_sale_item[item.sale_item_id]["qty"] += item.qty
-            returns_by_sale_item[item.sale_item_id]["refund"] += item.line_refund
+            returns_by_sale_item[item.sale_item_id]["return_credit"] += item.line_refund
+            returns_by_sale_item[item.sale_item_id]["cash_refund"] += cash_refund_allocations[item.id]
             units_returned += item.qty
-            refund_total += item.line_refund
+            return_credit_total += item.line_refund
+            cash_refund_total += cash_refund_allocations[item.id]
 
             revenue_bucket = _revenue_bucket(return_record.created_at, revenue_grouping)
             sales_over_time[revenue_bucket]["units_returned"] += item.qty
@@ -181,9 +225,10 @@ def build_sales_activity(*, start, end, product=None, revenue_grouping="day"):
         # Older imported records may have a return header without line items.
         # Keep that refund in unfiltered revenue totals without guessing a product.
         if product is None and not return_items and return_record.refund_total:
-            refund_total += return_record.refund_total
+            return_credit_total += financials["return_credit"]
+            cash_refund_total += financials["cash_refund"]
             revenue_bucket = _revenue_bucket(return_record.created_at, revenue_grouping)
-            sales_over_time[revenue_bucket]["sales_revenue"] -= return_record.refund_total
+            sales_over_time[revenue_bucket]["sales_revenue"] -= financials["return_credit"]
             cashier_key = str(return_record.cashier_id)
             cashier_row = cashier_totals[cashier_key]
             cashier_row["cashier"] = return_record.cashier.email
@@ -212,7 +257,7 @@ def build_sales_activity(*, start, end, product=None, revenue_grouping="day"):
             allocated_paid = paid_allocations.get(item.id, Decimal("0.00"))
             allocated_discount = discount_allocations.get(item.id, Decimal("0.00"))
             returned = returns_by_sale_item[item.id]
-            final_amount = allocated_paid - returned["refund"]
+            final_amount = allocated_paid - returned["return_credit"]
 
             units_sold += item.qty
             gross_revenue += allocated_paid
@@ -307,7 +352,9 @@ def build_sales_activity(*, start, end, product=None, revenue_grouping="day"):
             "units_sold": units_sold,
             "units_returned": units_returned,
             "net_units_sold": units_sold - units_returned,
-            "sales_revenue": _money(gross_revenue - refund_total),
+            "return_credits": _money(return_credit_total),
+            "cash_refunds": _money(cash_refund_total),
+            "sales_revenue": _money(gross_revenue - return_credit_total),
         },
         "sales_over_time": trend,
         "best_selling_products": best_selling[:10],

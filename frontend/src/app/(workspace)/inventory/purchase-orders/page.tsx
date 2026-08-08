@@ -17,6 +17,7 @@ import { useWorkspaceAccess } from "@/components/workspace-shell";
 import { api, apiRequest } from "@/lib/api";
 import { formatCurrency } from "@/lib/currency";
 import { sanitizeNumericInput } from "@/lib/form-validation";
+import { canEditPurchaseOrderDraft, purchaseOrderSubmitLabel } from "@/lib/purchase-order-workflow";
 import {
   getErrorMessage,
   type Product,
@@ -43,6 +44,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDebounce } from "@/lib/use-debounce";
+import { useSearchParams } from "next/navigation";
 
 type OrderLineDraft = {
   product_id: string;
@@ -56,6 +58,8 @@ const statusOptions = [
   { value: "active", label: "Active orders" },
   { value: "all", label: "All orders" },
   { value: "draft", label: "Draft" },
+  { value: "pending_approval", label: "Pending approval" },
+  { value: "rejected", label: "Rejected" },
   { value: "ordered", label: "Ordered" },
   { value: "partially_received", label: "Partially received" },
   { value: "received", label: "Received" },
@@ -67,6 +71,16 @@ const statusConfig: Record<string, { icon: React.ReactNode; label: string; class
     icon: <FileText size={12} />,
     label: "Draft",
     classes: "bg-[var(--gray-100)] text-[var(--gray-700)] ring-[var(--gray-200)]",
+  },
+  pending_approval: {
+    icon: <Clock size={12} />,
+    label: "Pending Approval",
+    classes: "bg-[var(--warning-50)] text-[var(--warning-700)] ring-[var(--warning-200)]",
+  },
+  rejected: {
+    icon: <XCircle size={12} />,
+    label: "Rejected",
+    classes: "bg-[var(--danger-50)] text-[var(--danger-700)] ring-[var(--danger-200)]",
   },
   ordered: {
     icon: <Send size={12} />,
@@ -172,6 +186,8 @@ type OrderSummary = {
   all: number;
   cancelled: number;
   draft: number;
+  pending_approval: number;
+  rejected: number;
   ordered: number;
   partially_received: number;
   received: number;
@@ -203,8 +219,14 @@ function getDeliveryTiming(order: PurchaseOrder) {
 
 export default function PurchaseOrdersPage() {
   const { addToast } = useToast();
-  const { hasPermission } = useWorkspaceAccess();
-  const canManageInventory = hasPermission("manage_inventory");
+  const { hasPermission, id: currentUserId, role } = useWorkspaceAccess();
+  const searchParams = useSearchParams();
+  const requestedOrderId = searchParams.get("order");
+  const canCreatePurchaseOrders = hasPermission("create_purchase_order");
+  const canApprovePurchaseOrders = hasPermission("approve_purchase_order");
+  const canReceivePurchaseOrders = hasPermission("receive_purchase_order");
+  const canCancelPurchaseOrders = hasPermission("cancel_purchase_order");
+  const isClerk = role === "clerk";
   const [orders, setOrders] = useState<PurchaseOrder[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
@@ -218,6 +240,8 @@ export default function PurchaseOrdersPage() {
     all: 0,
     cancelled: 0,
     draft: 0,
+    pending_approval: 0,
+    rejected: 0,
     ordered: 0,
     partially_received: 0,
     received: 0,
@@ -248,6 +272,8 @@ export default function PurchaseOrdersPage() {
   const [viewOrder, setViewOrder] = useState<PurchaseOrder | null>(null);
   const [cancelOrder, setCancelOrder] = useState<PurchaseOrder | null>(null);
   const [cancelReason, setCancelReason] = useState("");
+  const [rejectOrder, setRejectOrder] = useState<PurchaseOrder | null>(null);
+  const [rejectReason, setRejectReason] = useState("");
   const [deleteOrderTarget, setDeleteOrderTarget] = useState<PurchaseOrder | null>(null);
   const [removeLineTarget, setRemoveLineTarget] = useState<{
     order: PurchaseOrder;
@@ -278,6 +304,14 @@ export default function PurchaseOrdersPage() {
   useEffect(() => {
     void loadOrders();
   }, [loadOrders]);
+
+  useEffect(() => {
+    if (!requestedOrderId || !orders.length) return;
+    const requestedOrder = orders.find((order) => order.id === requestedOrderId);
+    if (requestedOrder && viewOrder?.id !== requestedOrder.id) {
+      setViewOrder(requestedOrder);
+    }
+  }, [orders, requestedOrderId, viewOrder?.id]);
 
   useEffect(() => {
     async function loadOptions() {
@@ -311,6 +345,15 @@ export default function PurchaseOrdersPage() {
       received: orderSummary.received,
     };
   }, [orderSummary]);
+
+  function canChangeDraft(order: PurchaseOrder) {
+    return canEditPurchaseOrderDraft({
+      role,
+      currentUserId,
+      createdBy: order.created_by,
+      canCreate: canCreatePurchaseOrders,
+    });
+  }
 
   const productOptions = useMemo(
     () => products.map((product) => ({ value: product.id, label: `${product.sku} - ${product.name}` })),
@@ -465,11 +508,14 @@ export default function PurchaseOrdersPage() {
     }
   }
 
-  async function runOrderAction(action: () => Promise<PurchaseOrder>, successText: string) {
+  async function runOrderAction(action: () => Promise<PurchaseOrder>, successText: string, approvalChanged = false) {
     setSaving(true);
     try {
       await action();
       addToast("success", successText);
+      if (approvalChanged && typeof window !== "undefined") {
+        window.dispatchEvent(new Event("purchase-order-approval-updated"));
+      }
       setReceiveOrder(null);
       await loadOrders(true);
     } catch (err) {
@@ -545,6 +591,18 @@ export default function PurchaseOrdersPage() {
     );
     setCancelOrder(null);
     setCancelReason("");
+    setViewOrder(null);
+  }
+
+  async function confirmRejectOrder() {
+    if (!rejectOrder || !rejectReason.trim()) return;
+    await runOrderAction(
+      () => api.rejectPurchaseOrder(rejectOrder.id, rejectReason.trim()),
+      "Purchase order rejected",
+      true,
+    );
+    setRejectOrder(null);
+    setRejectReason("");
     setViewOrder(null);
   }
 
@@ -708,7 +766,7 @@ export default function PurchaseOrdersPage() {
           >
             View
           </Button>
-          {canManageInventory && order.status === "draft" && (
+          {canChangeDraft(order) && order.status === "draft" && (
             <Button
               variant="ghost"
               size="sm"
@@ -719,23 +777,32 @@ export default function PurchaseOrdersPage() {
               Edit
             </Button>
           )}
-          {canManageInventory && order.status === "draft" && (
+          {canChangeDraft(order) && order.status === "draft" && (
             <Button
               variant="primary"
               size="sm"
               icon={<Send size={12} />}
-              onClick={() => runOrderAction(() => api.submitPurchaseOrder(order.id), "Purchase order submitted")}
+              onClick={() => runOrderAction(() => api.submitPurchaseOrder(order.id), isClerk ? "Submitted for manager approval" : "Purchase order approved and ordered")}
               disabled={saving || order.lines.length === 0}
             >
-              Submit
+              {purchaseOrderSubmitLabel(role)}
             </Button>
           )}
-          {canManageInventory && ["ordered", "partially_received"].includes(order.status) && (
+          {canApprovePurchaseOrders && order.status === "pending_approval" && (
+            <>
+              <Button variant="success" size="sm" onClick={() => runOrderAction(() => api.approvePurchaseOrder(order.id), "Purchase order approved", true) } disabled={saving}>Approve</Button>
+              <Button variant="danger" size="sm" onClick={() => { setRejectOrder(order); setRejectReason(""); }} disabled={saving}>Reject</Button>
+            </>
+          )}
+          {canChangeDraft(order) && order.status === "rejected" && (
+            <Button variant="secondary" size="sm" onClick={() => runOrderAction(() => api.returnPurchaseOrderToDraft(order.id), "Purchase order returned to draft") } disabled={saving}>Return to Draft</Button>
+          )}
+          {canReceivePurchaseOrders && ["ordered", "partially_received"].includes(order.status) && (
             <Button variant="success" size="sm" icon={<Truck size={12} />} onClick={() => openReceive(order)} disabled={saving}>
               Receive
             </Button>
           )}
-          {canManageInventory && order.status === "draft" && (
+          {canChangeDraft(order) && order.status === "draft" && (
             <Button
               variant="danger"
               size="sm"
@@ -746,7 +813,7 @@ export default function PurchaseOrdersPage() {
               Delete
             </Button>
           )}
-          {canManageInventory && order.status === "ordered" && (
+          {canCancelPurchaseOrders && order.status === "ordered" && (
             <Button
               variant="ghost"
               size="sm"
@@ -806,7 +873,7 @@ export default function PurchaseOrdersPage() {
             >
               Refresh
             </Button>
-            {canManageInventory ? (
+            {canCreatePurchaseOrders ? (
               <Button
                 onClick={openCreateOrder}
                 icon={<PackagePlus size={16} />}
@@ -1087,7 +1154,7 @@ export default function PurchaseOrdersPage() {
               <Button variant="ghost" onClick={() => setViewOrder(null)} disabled={saving}>
                 Close
               </Button>
-              {canManageInventory && viewOrder.status === "draft" && (
+              {canChangeDraft(viewOrder) && viewOrder.status === "draft" && (
                 <>
                   <Button
                     variant="secondary"
@@ -1116,16 +1183,25 @@ export default function PurchaseOrdersPage() {
                       setViewOrder(null);
                       void runOrderAction(
                         () => api.submitPurchaseOrder(order.id),
-                        "Purchase order submitted",
+                        isClerk ? "Submitted for manager approval" : "Purchase order approved and ordered",
                       );
                     }}
                     disabled={saving || viewOrder.lines.length === 0}
                   >
-                    Submit Order
+                    {purchaseOrderSubmitLabel(role)}
                   </Button>
                 </>
               )}
-              {canManageInventory && ["ordered", "partially_received"].includes(viewOrder.status) && (
+              {canApprovePurchaseOrders && viewOrder.status === "pending_approval" && (
+                <>
+                  <Button variant="success" onClick={() => { const order = viewOrder; setViewOrder(null); void runOrderAction(() => api.approvePurchaseOrder(order.id), "Purchase order approved", true); }} disabled={saving}>Approve</Button>
+                  <Button variant="danger" onClick={() => { const order = viewOrder; setViewOrder(null); setRejectOrder(order); setRejectReason(""); }} disabled={saving}>Reject</Button>
+                </>
+              )}
+              {canChangeDraft(viewOrder) && viewOrder.status === "rejected" && (
+                <Button variant="secondary" onClick={() => { const order = viewOrder; setViewOrder(null); void runOrderAction(() => api.returnPurchaseOrderToDraft(order.id), "Purchase order returned to draft"); }} disabled={saving}>Return to Draft</Button>
+              )}
+              {canReceivePurchaseOrders && ["ordered", "partially_received"].includes(viewOrder.status) && (
                 <Button
                   variant="success"
                   icon={<Truck size={14} />}
@@ -1139,7 +1215,7 @@ export default function PurchaseOrdersPage() {
                   Receive
                 </Button>
               )}
-              {canManageInventory && viewOrder.status === "ordered" && (
+              {canCancelPurchaseOrders && viewOrder.status === "ordered" && (
                 <Button
                   variant="secondary"
                   onClick={() => {
@@ -1183,6 +1259,25 @@ export default function PurchaseOrdersPage() {
                 <p className="mt-1 text-sm font-bold">{formatCurrency(viewOrder.actual_received_total)}</p>
               </div>
             </div>
+
+            {viewOrder.status === "pending_approval" && (
+              <div className="rounded-xl border border-[var(--warning-200)] bg-[var(--warning-50)] p-4 text-sm text-[var(--warning-800)]">
+                <p className="font-semibold">Pending Manager Approval</p>
+                <p className="mt-1">Submitted {formatDateTime(viewOrder.submitted_at)} by {viewOrder.created_by_email ?? "Unknown user"}. Review the supplier, products, costs, delivery date, and notes below.</p>
+              </div>
+            )}
+
+            {viewOrder.status === "rejected" && (
+              <div className="rounded-xl border border-[var(--danger-100)] bg-[var(--danger-50)] p-4 text-sm text-[var(--danger-800)]">
+                <p className="font-semibold">Rejected {formatDateTime(viewOrder.rejected_at)}</p>
+                <p className="mt-1">{viewOrder.rejection_reason}</p>
+                <p className="mt-1 text-xs">By {viewOrder.rejected_by_email ?? "Unknown user"}</p>
+              </div>
+            )}
+
+            {viewOrder.approved_at && (
+              <p className="text-xs text-[var(--success-700)]">Approved by {viewOrder.approved_by_email ?? "Unknown user"} on {formatDateTime(viewOrder.approved_at)}</p>
+            )}
 
             <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)]">
               <table className="w-full min-w-[650px] text-left text-sm">
@@ -1296,6 +1391,17 @@ export default function PurchaseOrdersPage() {
             )}
           </div>
         )}
+      </Modal>
+
+      <Modal
+        open={Boolean(rejectOrder)}
+        onClose={() => !saving && setRejectOrder(null)}
+        title="Reject Purchase Order"
+        subtitle={rejectOrder ? `${rejectOrder.order_no} will return to the clerk for correction.` : ""}
+        size="sm"
+        footer={<><Button variant="ghost" onClick={() => setRejectOrder(null)} disabled={saving}>Cancel</Button><Button variant="danger" onClick={confirmRejectOrder} loading={saving} disabled={!rejectReason.trim()}>Reject Order</Button></>}
+      >
+        <Input label="Rejection Reason" value={rejectReason} maxLength={500} onChange={(event) => setRejectReason(event.target.value)} placeholder="Why does this order need correction?" required />
       </Modal>
 
       {/* Cancel order confirmation */}
